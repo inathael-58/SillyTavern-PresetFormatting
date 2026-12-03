@@ -9,7 +9,7 @@
 
 ค่าพวกนี้เก็บอยู่ในไฟล์ preset เอง (`extensions.presetFormatting`) เลยติดไปด้วยเวลา rename, Save as หรือ export preset ไปแชร์ ถ้าคนที่ได้รับไปติดตั้ง extension นี้ไว้ ก็จะได้รูปแบบเดียวกัน
 
-พอรูปแบบย้ายไปอยู่ใน preset แล้ว connection profile ก็เหลือทำหน้าที่แค่เป็น "ท่อ" (API · endpoint · key · model · post-processing) และจับคู่กับ preset ไหนก็ได้ ถ้าใช้ [Chat Top Info Bar](https://github.com/SillyTavern/Extension-TopInfoBar) อยู่ extension นี้จะเพิ่มช่องเลือก preset ไว้ข้างช่องเลือก connection บนแถบนั้นให้
+พอรูปแบบย้ายไปอยู่ใน preset แล้ว connection profile ก็เหลือทำหน้าที่แค่เป็น "ท่อ" (API · endpoint · key · model · post-processing) และจับคู่กับ preset ไหนก็ได้ ถ้าใช้ [Chat Top Bar](https://github.com/inathael-58/TauriTavern-Chat-top-bar) (หรือ [Top Info Bar](https://github.com/SillyTavern/Extension-TopInfoBar) ตัวเดิม) อยู่ extension นี้จะเพิ่มช่องเลือก preset ไว้ข้างช่องเลือก connection บนแถบนั้นให้
 
 ```
 [≡ Kyoto RP        ▾]  [⛁ Pipe B        ▾]
@@ -29,13 +29,13 @@ Extensions → Install extension → วาง URL ของ repo นี้
    - บันทึกลงไฟล์ preset ทันที ไม่ต้องกด Update preset
 3. **ล้างค่าที่ทับกันใน connection profile** ไปที่ตั้งค่า Preset Formatting → ติ๊ก Reasoning Template / Start Reply With / Regex Preset → **เอาออกจากทุก profile** ไม่อย่างนั้นตอนสลับ profile ค่าใน profile จะทับค่าที่ preset ตั้งไว้ ถ้าเปลี่ยนใจกด **ย้อนกลับครั้งล่าสุด** ได้
    - ติ๊ก **Settings Preset** ด้วย ถ้าอยากให้การสลับ connection ไม่ลาก preset ติดมา (แนะนำถ้าจะใช้ dropdown สองช่อง)
-4. บน Chat Top Info Bar กดไอคอนปลั๊ก 🔌 เพื่อเปิดแถว connection แล้วช่อง preset จะอยู่ทางซ้าย
+4. บนแถบด้านบนของแชท (Chat Top Bar) กดไอคอนปลั๊ก 🔌 เพื่อเปิดแถว connection แล้วช่อง preset จะอยู่ทางซ้าย
 
 ## ล็อก preset กับแชท
 
 ล็อก **เฉพาะ preset** ไว้กับแชท (ไม่ผูก connection) เปิดแชทนั้นเมื่อไหร่ก็จะสลับไป preset ที่ล็อกไว้ให้ ส่วน connection ใช้ตัวที่เลือกอยู่ต่อไป
 
-- กดหมุด 📌 ข้างช่อง preset บน Chat Top Info Bar
+- กดหมุด 📌 ข้างช่อง preset บนแถบด้านบนของแชท
   - หมุดจาง = แชทนี้ยังไม่ล็อก แตะเพื่อล็อก preset ที่ใช้อยู่
   - หมุดเขียว = ล็อกไว้กับ preset ที่ใช้อยู่ แตะเพื่อปลดล็อก
   - หมุดส้ม = ล็อกไว้กับ preset อื่น (เพิ่งเปลี่ยนเอง) แตะเพื่อล็อกเป็น preset ที่ใช้อยู่ ถ้าไม่แตะ เปิดแชทครั้งหน้าจะกลับไป preset ที่ล็อกไว้
@@ -68,7 +68,7 @@ preset ที่คนทำปล่อยเวอร์ชันใหม่�
 |---|---|
 | ตั้งรูปแบบตาม preset อัตโนมัติ | ปิดแล้วจะไม่ตั้งค่าให้ตอนสลับ preset (ค่าที่เก็บไว้ยังอยู่ในไฟล์) |
 | แจ้งเตือนเมื่อตั้งรูปแบบ | toast บอกว่าสลับไป preset ไหนและตั้งอะไรให้บ้าง |
-| ช่องเลือก preset บน Chat Top Info Bar | เปิด/ปิดช่อง preset บนแถบ |
+| ช่องเลือก preset บนแถบด้านบนของแชท | เปิด/ปิดช่อง preset บนแถบ |
 | ซ่อนข้อความ API – model บนจอแคบ | จอกว้างไม่ถึง 600px (มือถือ) จะซ่อนข้อความด้านขวาของแถว ให้สองช่องมีที่ยาวขึ้น |
 | เปิด Scoped scripts เสมอ (ค่าเริ่มต้น: เปิด) | regex ในการ์ดตัวละครที่ถูกปิดจะถูกเปิดกลับทันที |
 | เปิด Preset scripts เสมอ (ค่าเริ่มต้น: ปิด) | เหมือนกัน แต่ใช้กับ regex ที่ฝังอยู่ในไฟล์ preset |
