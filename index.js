@@ -14,7 +14,7 @@
  * With formatting moved into presets, connection profiles only need to hold the
  * connection itself (source, endpoint, key, model, post-processing). To make that
  * pairing quick, a preset dropdown is added next to the connection dropdown of
- * the Chat Top Info Bar extension.
+ * the chat top bar (Chat Top Bar, or the older Top Info Bar extension).
  *
  * A chat can also be locked to a preset (chat_metadata.presetFormatting.lockedPreset):
  * opening the chat switches to that preset and leaves the connection alone.
@@ -26,7 +26,7 @@
 const MODULE = 'preset_formatting';
 const FIELD = 'presetFormatting';
 const LOG = '[PresetFormatting]';
-const VERSION = '1.5.0'; // keep in sync with manifest.json
+const VERSION = '1.5.1'; // keep in sync with manifest.json
 const BASE_URL = new URL('.', import.meta.url);
 
 const DEFAULTS = Object.freeze({
@@ -618,6 +618,12 @@ function syncTopBar() {
 }
 
 function watchForTopBar() {
+    // Chat Top Bar (the replacement for Top Info Bar) announces every time it builds its bar,
+    // including after a later rebuild, so the preset dropdown docks again without polling.
+    if (!watchForTopBar.bound) {
+        watchForTopBar.bound = true;
+        document.addEventListener('ctb:ready', () => { buildTopBar(); renderSettingsState(); });
+    }
     if (buildTopBar()) return;
     const obs = new MutationObserver(() => { if (buildTopBar()) obs.disconnect(); });
     obs.observe(document.body, { childList: true, subtree: true });
@@ -908,7 +914,7 @@ function renderSettings() {
             <div class="inline-drawer-content">
                 <label class="checkbox_label"><input type="checkbox" id="pf_enabled"> ตั้งรูปแบบตาม preset อัตโนมัติ</label>
                 <label class="checkbox_label"><input type="checkbox" id="pf_notify"> แจ้งเตือนเมื่อตั้งรูปแบบ</label>
-                <label class="checkbox_label"><input type="checkbox" id="pf_topbar"> ช่องเลือก preset บนแถบ Chat Top Info Bar</label>
+                <label class="checkbox_label"><input type="checkbox" id="pf_topbar"> ช่องเลือก preset บนแถบด้านบนของแชท (Chat Top Bar / Top Info Bar)</label>
                 <label class="checkbox_label" title="ข้อความ API – model ด้านขวาของแถบกินที่ ซ่อนเมื่อจอกว้างไม่ถึง 600px"><input type="checkbox" id="pf_hidestatus"> ซ่อนข้อความ API – model บนจอแคบ</label>
                 <small id="pf_topbar_state" class="pf_note"></small>
                 <label class="checkbox_label"><input type="checkbox" id="pf_askimport"> นำเข้า preset แล้วถามว่าเป็นเวอร์ชันใหม่ของตัวไหน</label>
@@ -919,7 +925,7 @@ function renderSettings() {
                     <span id="pf_lock_state"></span>
                     <div id="pf_lock_toggle" class="menu_button"></div>
                 </div>
-                <small class="pf_note">ล็อกแค่ preset ไม่แตะ connection · กดหมุด 📌 ข้างช่อง preset บน Top Info Bar หรือพิมพ์ <code>/preset-lock</code> ก็ได้ · branch ที่แตกจากแชทจะได้ล็อกเดิมติดไปด้วย</small>
+                <small class="pf_note">ล็อกแค่ preset ไม่แตะ connection · กดหมุด 📌 ข้างช่อง preset บนแถบด้านบน หรือพิมพ์ <code>/preset-lock</code> ก็ได้ · branch ที่แตกจากแชทจะได้ล็อกเดิมติดไปด้วย</small>
                 <small id="pf_lock_stcl" class="pf_note pf_warn" hidden>Character Locks (STCL) เปิด "Remember per chat" อยู่ มันจะสลับ preset ตามที่ตัวเองจำไว้ แย่งกับล็อกนี้และทำให้แชทรีโหลดซ้ำ ปิด Remember per chat ของ STCL (หรือปิด STCL) ถ้าจะใช้ล็อกของที่นี่</small>
 
                 <div class="pf_set_title">Regex scripts</div>
@@ -1003,8 +1009,8 @@ function renderSettingsState() {
     const tb = $id('pf_topbar_state');
     if (tb) {
         tb.textContent = !settings().topBar ? '' : !$id('extensionConnectionProfiles')
-            ? 'ไม่พบ Chat Top Info Bar — ติดตั้ง https://github.com/SillyTavern/Extension-TopInfoBar แล้วกดไอคอนปลั๊กบนแถบเพื่อเปิดแถว connection'
-            : 'ช่อง preset อยู่ในแถว connection ของ Top Info Bar (กดไอคอนปลั๊กบนแถบเพื่อเปิด/ปิดแถวนี้)';
+            ? 'ไม่พบแถบด้านบนของแชท — ติดตั้ง Chat Top Bar (https://github.com/inathael-58/TauriTavern-Chat-top-bar) แล้วกดไอคอนปลั๊กบนแถบเพื่อเปิดแถว connection'
+            : 'ช่อง preset อยู่ในแถว connection ของแถบด้านบน (กดไอคอนปลั๊กบนแถบเพื่อเปิด/ปิดแถวนี้)';
     }
 }
 
