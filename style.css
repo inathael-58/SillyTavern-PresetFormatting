@@ -110,6 +110,12 @@
 
 /* ---------- settings panel ---------- */
 
+.pf_settings {
+    contain: inline-size;
+    max-width: 100%;
+    overflow-wrap: anywhere;
+}
+
 .pf_settings .pf_set_title {
     margin: 12px 0 4px;
     font-weight: bold;
@@ -124,9 +130,81 @@
 
 .pf_settings .pf_set_row > span {
     flex: 1 1 14em;
+    min-width: 0;
 }
 
 .pf_settings .pf_set_row .menu_button {
+    margin: 0;
+    width: auto;
+    padding: 4px 10px;
+    gap: 6px;
+    white-space: nowrap;
+}
+
+.pf_redir_list {
+    display: flex;
+    flex-direction: column;
+    gap: 4px;
+    margin: 4px 0 6px;
+}
+
+.pf_redir_item {
+    display: flex;
+    align-items: center;
+    gap: 6px;
+    padding: 4px 8px;
+    border: 1px solid var(--SmartThemeBorderColor);
+    border-radius: 6px;
+}
+
+.pf_redir_pair {
+    flex: 1 1 0;
+    min-width: 0;
+    overflow-wrap: anywhere;
+    line-height: 1.35;
+}
+
+.pf_redir_pair i {
+    opacity: 0.7;
+    margin: 0 4px;
+}
+
+.pf_redir_del {
+    flex: 0 0 auto;
+    margin: 0;
+    width: auto;
+    padding: 3px 8px;
+}
+
+.pf_redir_form {
+    display: flex;
+    flex-direction: column;
+    gap: 6px;
+    margin-top: 4px;
+}
+
+.pf_redir_field {
+    display: flex;
+    align-items: center;
+    gap: 6px;
+    min-width: 0;
+}
+
+.pf_redir_lbl {
+    flex: 0 0 2.6em;
+    opacity: 0.8;
+}
+
+.pf_redir_field > input,
+.pf_redir_field > select {
+    flex: 1 1 0;
+    width: 0;
+    min-width: 0;
+    margin: 0;
+}
+
+.pf_redir_field > .menu_button {
+    flex: 0 0 auto;
     margin: 0;
     width: auto;
     padding: 4px 10px;
@@ -235,6 +313,15 @@
     flex-direction: column;
     gap: 8px;
     text-align: left;
+    max-width: 100%;
+    overflow-wrap: anywhere;
+}
+
+.pf_replace .pf_replace_old {
+    width: 100%;
+    max-width: 100%;
+    min-width: 0;
+    margin: 0;
 }
 
 .pf_replace h3 {

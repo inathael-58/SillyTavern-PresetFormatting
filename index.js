@@ -19,14 +19,26 @@
  * A chat can also be locked to a preset (chat_metadata.presetFormatting.lockedPreset):
  * opening the chat switches to that preset and leaves the connection alone.
  *
- * A newer version of a preset can take over the old one's name (asked on import, or from the editor),
- * so whatever points at that name keeps working.
+ * A newer version of a preset can replace an older one while keeping its own new name
+ * (asked on import, or from the editor): old -> new redirects are saved so chat locks
+ * auto-migrate when opened and connection profiles update right away.
  */
+
+import {
+    isSamePresetFamily,
+    guessOlder,
+    normalizeRedirects,
+    setRedirect,
+    removeRedirect,
+    resolveRedirect,
+    parsePresetRenamedEvent,
+    migrateProfilePresets,
+} from './lib.js';
 
 const MODULE = 'preset_formatting';
 const FIELD = 'presetFormatting';
 const LOG = '[PresetFormatting]';
-const VERSION = '1.5.1'; // keep in sync with manifest.json
+const VERSION = '1.6.0'; // keep in sync with manifest.json
 const BASE_URL = new URL('.', import.meta.url);
 
 const DEFAULTS = Object.freeze({
@@ -39,6 +51,7 @@ const DEFAULTS = Object.freeze({
     presetScriptsAlwaysOn: false,
     chatLock: true,
     askOnImport: true,
+    redirects: Object.freeze({}),
 });
 
 /** What a preset can carry, and the SillyTavern control each one drives. */
@@ -70,7 +83,10 @@ function settings() {
     if (!ext[MODULE]) ext[MODULE] = {};
     const s = ext[MODULE];
     for (const [k, v] of Object.entries(DEFAULTS)) {
-        if (s[k] === undefined) s[k] = v;
+        if (s[k] === undefined) s[k] = k === 'redirects' ? {} : v;
+    }
+    if (!s.redirects || typeof s.redirects !== 'object' || Array.isArray(s.redirects)) {
+        s.redirects = {};
     }
     return s;
 }
@@ -250,26 +266,11 @@ async function onPresetChanged(e) {
 
 // ---------------------------------------------------------------- newer version of a preset
 //
-// A preset update usually arrives as a file with another name ("Kyoto RP v2"), which leaves the old
-// version in the list and breaks everything that points at the old name (chat locks, connection
-// profiles, Character Locks). Here the newer one can take over the old name: its content is written
-// into the old preset's file, and the newly imported copy is removed.
-
-/** Name with version numbers and punctuation stripped, to guess which preset an import updates. */
-const presetKey = n => String(n ?? '').toLowerCase()
-    .replace(/\bv(?:er(?:sion)?)?\.?\s*\d+(?:[._-]\d+)*[a-z]?\b/g, ' ')
-    .replace(/\d+(?:[._]\d+)+/g, ' ')
-    .replace(/[\s\-_.,()[\]{}]+\d*\s*$/g, ' ')
-    .replace(/[\s\-_.,()[\]{}]+/g, ' ')
-    .trim();
-
-function guessOlder(newName, names) {
-    const k = presetKey(newName);
-    if (!k) return '';
-    return names.find(n => n !== newName && presetKey(n) === k)
-        ?? names.find(n => n !== newName && presetKey(n).length >= 4 && (k.startsWith(presetKey(n)) || presetKey(n).startsWith(k)))
-        ?? '';
-}
+// A preset update usually arrives as a file with another name ("Kyoto RP v2"). Instead of stuffing
+// the new content under the old name (which leaves a confusing old version name in the list), we
+// keep the new name, copy over any formatting from the old preset, optionally remove the old one,
+// and record `oldName -> newName` so chat locks auto-migrate when opened and connection profiles
+// update right away.
 
 function downloadJson(obj, fileName) {
     const url = URL.createObjectURL(new Blob([JSON.stringify(obj, null, 4)], { type: 'application/json' }));
@@ -281,35 +282,70 @@ function downloadJson(obj, fileName) {
 }
 
 /**
- * Put `newName`'s content under `oldName` and remove `newName`.
- * @param {{ keepFormat?: boolean, backup?: boolean }} opts keepFormat: keep the old preset's formatting
+ * Record `oldName -> newName` and update references we can reach immediately
+ * (connection profiles and the currently open chat's lock). Other chats migrate
+ * automatically when they are opened.
  */
-async function replacePreset(oldName, newName, { keepFormat = true, backup = false } = {}) {
+async function migratePresetReferences(oldName, newName) {
+    const s = settings();
+    s.redirects = setRedirect(s.redirects, oldName, newName);
+    const pm = presetManager();
+    const exists = name => pm?.findPreset(name) != null;
+    const profilesUpdated = migrateProfilePresets(ccProfiles(), s.redirects, exists);
+    const curLock = chatLock();
+    const resolvedCur = curLock ? resolveRedirect(curLock, s.redirects) : '';
+    if (curLock && resolvedCur === newName && curLock !== newName && exists(newName)) {
+        await setChatLock(newName);
+    }
+    save();
+    renderSettingsState();
+    return { profilesUpdated };
+}
+
+/**
+ * Make `newName` replace `oldName` while keeping `newName`'s name.
+ * @param {{ keepFormat?: boolean, deleteOld?: boolean, backup?: boolean }} opts
+ */
+async function replacePreset(oldName, newName, { keepFormat = true, deleteOld = true, backup = false } = {}) {
+    if (!oldName || !newName || oldName === newName) return;
     const pm = presetManager();
     const { presets, preset_names } = pm.getPresetList();
     const fresh = pm.getCompletionPresetByName(newName);
     const old = pm.getCompletionPresetByName(oldName);
-    if (!fresh || !old || preset_names[oldName] === undefined) throw new Error(`preset not found: ${!fresh ? newName : oldName}`);
+    if (!fresh || !old || preset_names[newName] === undefined) throw new Error(`preset not found: ${!fresh ? newName : oldName}`);
     if (backup) downloadJson(old, `${oldName} (ก่อนแทนที่).json`);
 
-    const body = structuredClone(fresh);
     const oldFmt = readFormat(oldName);
+    let copiedFmt = false;
     if (keepFormat && Object.keys(oldFmt).length) {
+        const body = structuredClone(fresh);
         body.extensions = { ...(body.extensions && typeof body.extensions === 'object' ? body.extensions : {}), [FIELD]: oldFmt };
+        await pm.savePreset(newName, body, { skipUpdate: true });
+        presets[preset_names[newName]] = body;
+        copiedFmt = true;
     }
-    await pm.savePreset(oldName, body, { skipUpdate: true });
-    presets[preset_names[oldName]] = body;
 
-    // Select the old name before deleting, so SillyTavern does not jump to the first preset in the list.
+    // Make sure the new preset (not the old one) is selected before deleting the old preset,
+    // so SillyTavern does not jump to the first preset in the list.
     const cur = currentPresetName();
-    if (cur === oldName || cur === newName) await pm.selectPreset(pm.findPreset(oldName));
-    if (!(await pm.deletePreset(newName))) toast.warn(`ลบ “${esc(newName)}” ออกจาก server ไม่สำเร็จ ลบเองได้จากรายการ preset`);
-    await ctx().eventSource.emit(ctx().event_types.PRESET_DELETED, { apiId: 'openai', name: newName });
-    if (chatLock() === newName) await setChatLock(oldName);
-    save();
+    if (cur === oldName) {
+        await pm.selectPreset(pm.findPreset(newName));
+    } else if (cur === newName && copiedFmt && settings().enabled) {
+        applyFormat(oldFmt);
+    }
+
+    if (deleteOld) {
+        if (!(await pm.deletePreset(oldName))) toast.warn(`ลบ “${esc(oldName)}” ออกจาก server ไม่สำเร็จ ลบเองได้จากรายการ preset`);
+        await ctx().eventSource.emit(ctx().event_types.PRESET_DELETED, { apiId: 'openai', name: oldName });
+    }
+
+    await migratePresetReferences(oldName, newName);
     syncTopBar();
+    syncLockUi();
     renderEditor();
-    toast.ok(`“${esc(oldName)}” เป็นเวอร์ชันใหม่แล้ว (จาก “${esc(newName)}”)`);
+    toast.ok(deleteOld
+        ? `แทนที่ “${esc(oldName)}” ด้วย “${esc(newName)}” แล้ว · แชทที่ล็อกชื่อเดิมจะย้ายตามอัตโนมัติ`
+        : `เชื่อม “${esc(oldName)}” → “${esc(newName)}” แล้ว · แชทที่ล็อกชื่อเดิมจะย้ายตามอัตโนมัติ`);
 }
 
 /** Ask which existing preset `newName` is a newer version of, then replace it. */
@@ -323,25 +359,29 @@ async function offerReplace(newName, { imported = false } = {}) {
         return;
     }
     const guess = guessOlder(newName, names);
+    const hasNewFmt = Object.keys(readFormat(newName)).length > 0;
 
     const box = document.createElement('div');
     box.className = 'pf_replace';
     box.innerHTML = `
         <h3>${imported ? `นำเข้า “${esc(newName)}” แล้ว` : `“${esc(newName)}”`}</h3>
-        <p>เป็นเวอร์ชันใหม่ของ preset ไหน? เลือกตัวเก่า แล้วเนื้อหาของ “${esc(newName)}” จะไปอยู่ใต้ชื่อเดิมแทน ตัวเก่าถูกเขียนทับ และ “${esc(newName)}” จะถูกลบออกจากรายการ</p>
+        <p>เป็นเวอร์ชันใหม่ของ preset ไหน? เลือกตัวเก่าเพื่อคงชื่อ “${esc(newName)}” ไว้แทน และให้แชทที่ล็อกตัวเก่าย้ายมาใช้ชื่อใหม่ให้อัตโนมัติตอนเปิดแชท</p>
         <select class="text_pole pf_replace_old">
             <option value="">— ไม่ใช่ เก็บเป็น preset แยก —</option>
             ${names.map(n => `<option value="${esc(n)}"${n === guess ? ' selected' : ''}>${esc(n)}</option>`).join('')}
         </select>
-        <label class="checkbox_label"><input type="checkbox" class="pf_replace_fmt" checked> ใช้รูปแบบประจำ preset ของตัวเก่าต่อ <small class="pf_replace_fmt_sum"></small></label>
+        <label class="checkbox_label"><input type="checkbox" class="pf_replace_fmt"${hasNewFmt ? '' : ' checked'}> ใช้รูปแบบประจำ preset ของตัวเก่าต่อ <small class="pf_replace_fmt_sum"></small></label>
+        <label class="checkbox_label"><input type="checkbox" class="pf_replace_del" checked> ลบตัวเก่าออกจากรายการ</label>
         <label class="checkbox_label"><input type="checkbox" class="pf_replace_backup"> ดาวน์โหลดไฟล์ตัวเก่าเก็บไว้ก่อน</label>
-        <small class="pf_note">ล็อกแชท · connection profile · Character Locks ที่อ้างชื่อเดิมไว้ยังใช้ได้เหมือนเดิม</small>`;
+        <small class="pf_note">ล็อกแชทที่ชี้ไปตัวเก่าจะอัปเดตเป็นชื่อใหม่ให้อัตโนมัติเมื่อเปิดแชท · connection profile ที่อ้างชื่อเก่าจะอัปเดตให้ทันที</small>`;
     const sel = /** @type {HTMLSelectElement} */ (box.querySelector('.pf_replace_old'));
     const fmtRow = box.querySelector('.pf_replace_fmt').closest('label');
     const syncFmt = () => {
         const sum = sel.value ? summaryOf(readFormat(sel.value)) : '';
         fmtRow.hidden = !sum;
-        box.querySelector('.pf_replace_fmt_sum').textContent = sum ? `(${sum})` : '';
+        box.querySelector('.pf_replace_fmt_sum').textContent = sum
+            ? `(${sum}${hasNewFmt ? ' · ตัวใหม่มีรูปแบบของตัวเองอยู่แล้ว' : ''})`
+            : '';
     };
     sel.addEventListener('change', syncFmt);
     syncFmt();
@@ -352,6 +392,7 @@ async function offerReplace(newName, { imported = false } = {}) {
     try {
         await replacePreset(oldName, newName, {
             keepFormat: !!(/** @type {HTMLInputElement} */ (box.querySelector('.pf_replace_fmt')).checked),
+            deleteOld: !!(/** @type {HTMLInputElement} */ (box.querySelector('.pf_replace_del')).checked),
             backup: !!(/** @type {HTMLInputElement} */ (box.querySelector('.pf_replace_backup')).checked),
         });
     } catch (e) {
@@ -425,7 +466,7 @@ function buildEditor() {
             <div class="pf_btns">
                 <div id="pf_capture" class="menu_button" title="ติ๊กทุกช่องแล้วใส่ค่าที่ SillyTavern ใช้อยู่ตอนนี้"><i class="fa-solid fa-camera"></i> ดึงค่าที่ใช้อยู่</div>
                 <div id="pf_clear" class="menu_button" title="เลิกให้ preset นี้กำหนดค่าใด ๆ"><i class="fa-solid fa-eraser"></i> ล้าง</div>
-                <div id="pf_replace" class="menu_button" title="ให้ preset นี้ไปแทนตัวเก่า โดยใช้ชื่อของตัวเก่า แล้วลบชื่อนี้ออก"><i class="fa-solid fa-code-compare"></i> เป็นเวอร์ชันใหม่ของ…</div>
+                <div id="pf_replace" class="menu_button" title="ให้ preset นี้มาแทนตัวเก่าโดยคงชื่อใหม่ไว้ ล็อกแชทเดิมจะย้ายตามอัตโนมัติ"><i class="fa-solid fa-code-compare"></i> เป็นเวอร์ชันใหม่ของ…</div>
             </div>
             <small id="pf_editor_warn" class="pf_warn"></small>
         </div>`;
@@ -671,12 +712,32 @@ async function toggleChatLock() {
     if (!hasChat()) return toast.info('เปิดแชทก่อน');
     if (!isChatCompletion()) return toast.info('ล็อก preset ใช้ได้กับ Chat Completion เท่านั้น');
     const cur = currentPresetName();
-    if (chatLock() && chatLock() === cur) {
+    const prev = chatLock();
+    if (prev && prev === cur) {
         await setChatLock('');
         toast.info('ปลดล็อก preset ของแชทนี้แล้ว');
     } else {
         await setChatLock(cur);
-        toast.ok(`ล็อก “${esc(cur)}” ไว้กับแชทนี้แล้ว`);
+        const prevMissing = !!prev && presetManager()?.findPreset(prev) == null;
+        const canOfferRedirect = !!prev && prev !== cur
+            && (prevMissing || isSamePresetFamily(prev, cur))
+            && resolveRedirect(prev, settings().redirects) !== cur;
+        if (canOfferRedirect && globalThis.toastr?.success) {
+            globalThis.toastr.success(
+                `ล็อก “${esc(cur)}” ไว้กับแชทนี้แล้ว<br><small>แตะที่นี่เพื่อย้ายแชทอื่นที่ล็อก “${esc(prev)}” มาเป็น “${esc(cur)}” อัตโนมัติด้วย</small>`,
+                'Preset Formatting',
+                {
+                    timeOut: 8000, extendedTimeOut: 4000, closeButton: true, escapeHtml: false,
+                    onclick: () => {
+                        migratePresetReferences(prev, cur)
+                            .then(() => toast.ok(`แชทที่ล็อก “${esc(prev)}” จะย้ายมาเป็น “${esc(cur)}” อัตโนมัติเมื่อเปิด`))
+                            .catch(e => console.error(LOG, 'migrate redirect', e));
+                    },
+                },
+            );
+        } else {
+            toast.ok(`ล็อก “${esc(cur)}” ไว้กับแชทนี้แล้ว`);
+        }
     }
 }
 
@@ -684,22 +745,49 @@ let lockWarned = '';
 const lockRounds = new Map(); // chat|preset -> times we switched to the locked preset (see looping)
 let lockFightWarned = '';
 
-/** Switch to the open chat's locked preset, if it has one and it is not already selected. */
+/** Switch to the open chat's locked preset, auto-migrating replaced/renamed presets along the way. */
 async function applyChatLock() {
     syncLockUi();
     if (!settings().chatLock || !isChatCompletion()) return;
-    const name = chatLock();
-    if (!name || name === currentPresetName()) return;
+    const rawName = chatLock();
+    if (!rawName) return;
     const pm = presetManager();
-    const value = pm?.findPreset(name);
+    if (!pm) return;
+    const name = resolveRedirect(rawName, settings().redirects) || rawName;
+    const value = pm.findPreset(name);
     const key = `${ctx().chatId}|${name}`;
     if (value === undefined || value === null) {
         if (lockWarned !== key) {
             lockWarned = key;
-            toast.warn(`แชทนี้ล็อกไว้กับ preset “${esc(name)}” แต่หา preset นี้ไม่พบ (ถูกลบหรือเปลี่ยนชื่อ?)`);
+            const guess = guessOlder(name, pm.getAllPresets());
+            const label = name !== rawName ? `“${esc(rawName)}” (ย้ายไป “${esc(name)}”)` : `“${esc(name)}”`;
+            if (guess && globalThis.toastr?.warning) {
+                globalThis.toastr.warning(
+                    `แชทนี้ล็อกไว้กับ preset ${label} แต่หาไม่พบ<br><small>แตะที่นี่เพื่อย้ายล็อกเป็น “${esc(guess)}” (รวมแชทอื่นด้วย)</small>`,
+                    'Preset Formatting',
+                    {
+                        timeOut: 10_000, extendedTimeOut: 4000, closeButton: true, escapeHtml: false,
+                        onclick: () => {
+                            migratePresetReferences(rawName, guess)
+                                .then(() => (name !== rawName ? migratePresetReferences(name, guess) : null))
+                                .then(() => applyChatLock())
+                                .then(() => toast.ok(`ย้ายล็อก “${esc(rawName)}” → “${esc(guess)}” แล้ว`))
+                                .catch(e => console.error(LOG, 'migrate missing lock', e));
+                        },
+                    },
+                );
+            } else {
+                toast.warn(`แชทนี้ล็อกไว้กับ preset ${label} แต่หา preset นี้ไม่พบ (ถูกลบหรือเปลี่ยนชื่อ?)`);
+            }
         }
         return;
     }
+    if (name !== rawName) {
+        console.log(LOG, 'chat lock migrated:', rawName, '→', name);
+        await setChatLock(name);
+        if (settings().notify) toast.info(`อัปเดตล็อกแชทจาก “${esc(rawName)}” → “${esc(name)}” แล้ว`);
+    }
+    if (name === currentPresetName()) return;
     // Back on another preset again right after we switched: something else is choosing presets for this chat.
     if (looping(lockRounds, key)) {
         if (lockFightWarned !== key) {
@@ -925,8 +1013,24 @@ function renderSettings() {
                     <span id="pf_lock_state"></span>
                     <div id="pf_lock_toggle" class="menu_button"></div>
                 </div>
-                <small class="pf_note">ล็อกแค่ preset ไม่แตะ connection · กดหมุด 📌 ข้างช่อง preset บนแถบด้านบน หรือพิมพ์ <code>/preset-lock</code> ก็ได้ · branch ที่แตกจากแชทจะได้ล็อกเดิมติดไปด้วย</small>
+                <small class="pf_note">ล็อกแค่ preset ไม่แตะ connection · กดหมุดข้างช่อง preset บนแถบด้านบน หรือพิมพ์ <code>/preset-lock</code> ก็ได้ · branch ที่แตกจากแชทจะได้ล็อกเดิมติดไปด้วย</small>
                 <small id="pf_lock_stcl" class="pf_note pf_warn" hidden>Character Locks (STCL) เปิด "Remember per chat" อยู่ มันจะสลับ preset ตามที่ตัวเองจำไว้ แย่งกับล็อกนี้และทำให้แชทรีโหลดซ้ำ ปิด Remember per chat ของ STCL (หรือปิด STCL) ถ้าจะใช้ล็อกของที่นี่</small>
+
+                <div class="pf_set_title">ย้ายล็อก preset เก่า → ใหม่</div>
+                <small class="pf_note">เมื่อแทนที่หรือเปลี่ยนชื่อ preset ระบบจะจำคู่ไว้ให้เอง แชทที่ล็อกชื่อเดิมจะย้ายมาชื่อใหม่อัตโนมัติเมื่อเปิดแชท หรือเพิ่มคู่เองด้านล่างก็ได้</small>
+                <div id="pf_redir_list" class="pf_redir_list"></div>
+                <div class="pf_redir_form">
+                    <div class="pf_redir_field">
+                        <span class="pf_redir_lbl">เก่า</span>
+                        <input type="text" id="pf_redir_from" class="text_pole" list="pf_redir_from_list" placeholder="ชื่อ preset เก่า">
+                        <datalist id="pf_redir_from_list"></datalist>
+                    </div>
+                    <div class="pf_redir_field">
+                        <span class="pf_redir_lbl">ใหม่</span>
+                        <select id="pf_redir_to" class="text_pole"></select>
+                        <div id="pf_redir_add" class="menu_button" title="เพิ่มการย้ายล็อกแชทอัตโนมัติ"><i class="fa-solid fa-plus"></i> เพิ่ม</div>
+                    </div>
+                </div>
 
                 <div class="pf_set_title">Regex scripts</div>
                 <label class="checkbox_label"><input type="checkbox" id="pf_scoped_on"> เปิด Scoped scripts (regex ในการ์ดตัวละคร) เสมอ</label>
@@ -965,6 +1069,29 @@ function renderSettings() {
     bind('pf_chatlock', 'chatLock', () => { syncLockUi(); applyChatLockSoon(); });
     $id('pf_lock_toggle').addEventListener('click', () => toggleChatLock());
 
+    $id('pf_redir_add').addEventListener('click', async () => {
+        const fromEl = /** @type {HTMLInputElement} */ ($id('pf_redir_from'));
+        const toEl = /** @type {HTMLSelectElement} */ ($id('pf_redir_to'));
+        const from = fromEl.value.trim();
+        const to = toEl.value.trim();
+        if (!from || !to) { toast.info('ใส่ชื่อ preset เก่าและเลือกตัวใหม่ก่อน'); return; }
+        if (from === to) { toast.info('ชื่อเก่ากับชื่อใหม่เหมือนกัน'); return; }
+        await migratePresetReferences(from, to);
+        fromEl.value = '';
+        applyChatLockSoon();
+        toast.ok(`แชทที่ล็อก “${esc(from)}” จะย้ายมาเป็น “${esc(to)}” อัตโนมัติเมื่อเปิด`);
+    });
+    $id('pf_redir_list').addEventListener('click', e => {
+        const btn = /** @type {HTMLElement|null} */ (e.target)?.closest?.('.pf_redir_del');
+        if (!btn) return;
+        const from = btn.dataset.from;
+        if (!from) return;
+        settings().redirects = removeRedirect(settings().redirects, from);
+        save();
+        renderSettingsState();
+        toast.info(`ยกเลิกการย้ายล็อกของ “${esc(from)}” แล้ว`);
+    });
+
     $id('pf_clean_fields').innerHTML = Object.entries(PROFILE_FIELDS).map(([f, { label, checked }]) =>
         `<label class="checkbox_label"><input type="checkbox" data-f="${f}" ${checked ? 'checked' : ''}> ${esc(label)} <small class="pf_count" data-f="${f}"></small></label>`).join('');
     $id('pf_clean_run').addEventListener('click', () => {
@@ -987,6 +1114,36 @@ function renderSettings() {
     renderSettingsState();
 }
 
+function renderRedirectsUi() {
+    const list = $id('pf_redir_list');
+    if (list) {
+        const entries = Object.entries(normalizeRedirects(settings().redirects));
+        list.innerHTML = entries.length
+            ? entries.map(([from, to]) => `
+                <div class="pf_redir_item">
+                    <span class="pf_redir_pair"><b>${esc(from)}</b> <i class="fa-solid fa-arrow-right"></i> <b>${esc(to)}</b></span>
+                    <div class="menu_button pf_redir_del" data-from="${esc(from)}" title="ลบคู่นี้"><i class="fa-solid fa-xmark"></i></div>
+                </div>`).join('')
+            : '<small class="pf_note">ยังไม่มีรายการย้ายล็อก</small>';
+    }
+    const pm = presetManager();
+    const presets = pm?.getAllPresets?.().filter(Boolean) ?? [];
+    const curLock = chatLock();
+    const fromOpts = curLock && !presets.includes(curLock) ? [curLock, ...presets] : presets;
+    const dl = $id('pf_redir_from_list');
+    if (dl) dl.innerHTML = fromOpts.map(n => `<option value="${esc(n)}"></option>`).join('');
+    const toSel = /** @type {HTMLSelectElement|null} */ ($id('pf_redir_to'));
+    if (toSel) {
+        const prev = toSel.value;
+        const cur = currentPresetName();
+        toSel.innerHTML = presets.length
+            ? presets.map(n => `<option value="${esc(n)}">${esc(n)}</option>`).join('')
+            : '<option value="">(ยังไม่มี preset)</option>';
+        if (prev && presets.includes(prev)) toSel.value = prev;
+        else if (cur && presets.includes(cur)) toSel.value = cur;
+    }
+}
+
 function renderSettingsState() {
     if (!$id('pf_settings')) return;
     const bound = !!(/** @type {HTMLInputElement} */ ($id('bind_preset_to_connection'))?.checked);
@@ -1001,6 +1158,7 @@ function renderSettingsState() {
         el.textContent = n ? `(${n} profile)` : '(ไม่มี)';
     });
     syncLockUi();
+    renderRedirectsUi();
     const last = settings().lastCleanup;
     const undo = $id('pf_clean_undo');
     undo.hidden = !last;
@@ -1045,11 +1203,21 @@ async function reloadWithFreshFiles() {
     try {
         // cache: 'reload' fetches from the server and overwrites the browser's cached copy,
         // so the page reload below picks up the new files.
-        await Promise.all(['index.js', 'style.css', 'manifest.json'].map(f =>
+        await Promise.all(['index.js', 'lib.js', 'style.css', 'manifest.json'].map(f =>
             fetch(new URL(f, BASE_URL), { cache: 'reload' }).catch(() => null)));
     } finally {
         location.reload();
     }
+}
+
+async function onPresetRenamed(e, arg2) {
+    const info = parsePresetRenamedEvent(e, arg2);
+    if (info) {
+        try { await migratePresetReferences(info.oldName, info.newName); }
+        catch (err) { console.error(LOG, 'preset rename migrate', err); }
+    }
+    syncTopBar();
+    renderEditor();
 }
 
 // ---------------------------------------------------------------- init
@@ -1084,12 +1252,17 @@ function init() {
     };
     eventSource.once(E.APP_READY, start);
     setTimeout(start, 8000); // in case APP_READY had already fired (extension enabled without a reload)
-    if (E.PRESET_RENAMED) eventSource.on(E.PRESET_RENAMED, () => { syncTopBar(); renderEditor(); });
-    if (E.PRESET_DELETED) eventSource.on(E.PRESET_DELETED, () => { syncTopBar(); renderEditor(); });
+    if (E.PRESET_RENAMED) eventSource.on(E.PRESET_RENAMED, onPresetRenamed);
+    if (E.PRESET_DELETED) eventSource.on(E.PRESET_DELETED, () => { syncTopBar(); renderEditor(); renderSettingsState(); });
 
     document.addEventListener('visibilitychange', () => { if (document.visibilityState === 'visible') checkForNewVersion(); });
     setTimeout(checkForNewVersion, 3000);
-    globalThis.PresetFormatting = { VERSION, checkForNewVersion, reloadWithFreshFiles, readFormat, writeFormat, applyFormat, settings, syncTopBar, renderEditor, getChatLock: chatLock, setChatLock, applyChatLock, replacePreset, offerReplace };
+    globalThis.PresetFormatting = {
+        VERSION, checkForNewVersion, reloadWithFreshFiles, readFormat, writeFormat, applyFormat, settings,
+        syncTopBar, renderEditor, getChatLock: chatLock, setChatLock, applyChatLock, replacePreset, offerReplace,
+        resolveRedirect: name => resolveRedirect(name, settings().redirects),
+        migratePresetReferences,
+    };
     console.log(LOG, 'loaded', `v${VERSION}`);
 }
 
