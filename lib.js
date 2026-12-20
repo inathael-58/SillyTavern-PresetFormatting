@@ -126,3 +126,304 @@ export function migrateProfilePresets(profiles, redirects, exists = null) {
     }
     return count;
 }
+
+// ---------------------------------------------------------------- connection profile guard
+
+export const GUARDED_FIELDS = Object.freeze(['id', 'name', 'mode', 'api', 'api-url', 'model', 'proxy']);
+
+const API_KEY_PREFIX_RE = /^(?:sk-|AIza|gsk_|xai-|hf_)/;
+const BEARER_PREFIX_RE = /^bearer\s+/i;
+const BARE_TOKEN_RE = /^[A-Za-z0-9_-]{24,}$/;
+
+function looksLikeKeyValue(v) {
+    const s = String(v ?? '').trim();
+    if (!s) return false;
+    return API_KEY_PREFIX_RE.test(s) || BEARER_PREFIX_RE.test(s) || BARE_TOKEN_RE.test(s);
+}
+
+/**
+ * Inspect an `api-url` or `proxy` value to catch API keys accidentally pasted or
+ * AutoFilled into URL fields, or malformed endpoints.
+ */
+export function inspectApiUrl(raw, { allowEmpty = true } = {}) {
+    if (raw == null) {
+        return allowEmpty
+            ? { ok: true, reason: 'empty', normalized: '' }
+            : { ok: false, reason: 'empty_required', normalized: '' };
+    }
+    const s = String(raw).trim();
+    if (!s) {
+        return allowEmpty
+            ? { ok: true, reason: 'empty', normalized: '' }
+            : { ok: false, reason: 'empty_required', normalized: '' };
+    }
+    if (BEARER_PREFIX_RE.test(s) || API_KEY_PREFIX_RE.test(s)) {
+        return { ok: false, reason: 'looks_like_api_key', normalized: s };
+    }
+    if (/\s/.test(s)) {
+        return { ok: false, reason: 'contains_whitespace', normalized: s };
+    }
+    if (!s.includes('://') && BARE_TOKEN_RE.test(s)) {
+        return { ok: false, reason: 'looks_like_api_key', normalized: s };
+    }
+    if (!/^https?:\/\//i.test(s)) {
+        return { ok: false, reason: 'missing_scheme', normalized: s };
+    }
+    let url;
+    try { url = new URL(s); } catch {
+        return { ok: false, reason: 'invalid_url', normalized: s };
+    }
+    if (url.protocol !== 'http:' && url.protocol !== 'https:') {
+        return { ok: false, reason: 'invalid_url', normalized: s };
+    }
+    const host = url.hostname.toLowerCase();
+    const isIpv6 = /^\[[0-9a-f:]+\]$/.test(host);
+    if (!host || (host !== 'localhost' && !isIpv6 && (!host.includes('.') || host === '.'))) {
+        return { ok: false, reason: 'invalid_host', normalized: s };
+    }
+    for (const part of [url.username, url.password]) {
+        if (!part) continue;
+        let decoded = part;
+        try { decoded = decodeURIComponent(part); } catch { /* keep raw */ }
+        if (looksLikeKeyValue(part) || looksLikeKeyValue(decoded)) {
+            return { ok: false, reason: 'embedded_key', normalized: s };
+        }
+    }
+    return { ok: true, reason: 'ok', normalized: s };
+}
+
+/** Extract allowlisted string fields for a Chat Completion (`mode === 'cc'`) profile. */
+export function extractProfileSnapshot(profile) {
+    if (!profile || typeof profile !== 'object') return null;
+    const id = typeof profile.id === 'string' ? profile.id.trim() : '';
+    if (!id || profile.mode !== 'cc') return null;
+    const out = {};
+    for (const f of GUARDED_FIELDS) {
+        const v = profile[f];
+        if (f === 'api-url') out[f] = typeof v === 'string' ? v.trim() : '';
+        else if (f === 'id') out[f] = id;
+        else out[f] = typeof v === 'string' ? v : '';
+    }
+    return out;
+}
+
+/** Insert or update a profile snapshot, refusing to overwrite with a poisoned URL. */
+export function upsertProfileSnapshot(store, profile, { now = Date.now(), source = 'verified-load', allowEmptyCustomUrl = false } = {}) {
+    const base = store && typeof store === 'object' ? store : {};
+    const snap = extractProfileSnapshot(profile);
+    if (!snap) return { store: base, updated: false, reason: 'invalid_profile', check: null };
+    const check = inspectApiUrl(snap['api-url'], { allowEmpty: snap.api !== 'custom' || allowEmptyCustomUrl });
+    if (!check.ok) return { store: base, updated: false, reason: check.reason, check };
+    snap['api-url'] = check.normalized;
+    const prev = base[snap.id];
+    if (prev && GUARDED_FIELDS.every(f => String(prev[f] ?? '') === String(snap[f] ?? ''))) {
+        return { store: base, updated: false, reason: 'unchanged', check };
+    }
+    const next = {
+        ...base,
+        [snap.id]: {
+            ...snap,
+            savedAt: now,
+            revision: (Number(prev?.revision) || 0) + 1,
+            source: String(source || 'verified-load'),
+        },
+    };
+    return { store: next, updated: true, reason: 'ok', check };
+}
+
+/** Return a copy of `store` without `id`. */
+export function removeProfileSnapshot(store, id) {
+    const out = { ...(store && typeof store === 'object' ? store : {}) };
+    if (id && id in out) delete out[id];
+    return out;
+}
+
+/** Serialize snapshot store into versioned JSON payload (allowlisted fields only). */
+export function serializeSnapshots(store) {
+    const snapshots = {};
+    for (const [id, entry] of Object.entries(store || {})) {
+        const snap = extractProfileSnapshot(entry);
+        if (!snap) continue;
+        snapshots[id] = {
+            ...snap,
+            savedAt: Number(entry.savedAt) || 0,
+            revision: Number(entry.revision) || 1,
+            source: typeof entry.source === 'string' ? entry.source : 'verified-load',
+        };
+    }
+    return { version: 1, snapshots };
+}
+
+/** Parse and sanitize exported/stored snapshot JSON, skipping invalid or poisoned entries. */
+export function parseSnapshots(rawJson) {
+    let parsed = rawJson;
+    if (typeof rawJson === 'string') {
+        try { parsed = JSON.parse(rawJson); } catch { return { snapshots: {}, imported: 0, skipped: 0 }; }
+    }
+    const map = parsed && typeof parsed === 'object'
+        ? (parsed.snapshots && typeof parsed.snapshots === 'object' ? parsed.snapshots : null)
+        : null;
+    if (!map) return { snapshots: {}, imported: 0, skipped: 0 };
+    const snapshots = {};
+    let imported = 0;
+    let skipped = 0;
+    for (const entry of Object.values(map)) {
+        const snap = extractProfileSnapshot(entry);
+        if (!snap) { skipped++; continue; }
+        const check = inspectApiUrl(snap['api-url'], { allowEmpty: snap.api !== 'custom' });
+        if (!check.ok) { skipped++; continue; }
+        snap['api-url'] = check.normalized;
+        snapshots[snap.id] = {
+            ...snap,
+            savedAt: Number(entry.savedAt) || 0,
+            revision: Number(entry.revision) || 1,
+            source: typeof entry.source === 'string' ? entry.source : 'import',
+        };
+        imported++;
+    }
+    return { snapshots, imported, skipped };
+}
+
+/** Evaluate DOM draft values before allowing Connection Manager Save/Update to proceed. */
+export function evaluatePreSaveCommit(domDraft, liveProfile = null, existingSnapshot = null) {
+    const api = String(domDraft?.api ?? liveProfile?.api ?? '').trim();
+    const urlCheck = inspectApiUrl(domDraft?.apiUrl, { allowEmpty: api !== 'custom' });
+    if (!urlCheck.ok) {
+        let fallbackUrl = '';
+        for (const cand of [existingSnapshot?.['api-url'], liveProfile?.['api-url']]) {
+            if (!cand) continue;
+            const c = inspectApiUrl(cand, { allowEmpty: false });
+            if (c.ok) { fallbackUrl = c.normalized; break; }
+        }
+        return { allowSave: false, reason: urlCheck.reason, field: 'api-url', fallbackUrl };
+    }
+    const proxyCheck = inspectApiUrl(domDraft?.proxy, { allowEmpty: true });
+    if (!proxyCheck.ok) {
+        let fallbackUrl = '';
+        for (const cand of [existingSnapshot?.proxy, liveProfile?.proxy]) {
+            if (!cand) continue;
+            const c = inspectApiUrl(cand, { allowEmpty: false });
+            if (c.ok) { fallbackUrl = c.normalized; break; }
+        }
+        return { allowSave: false, reason: proxyCheck.reason, field: 'proxy', fallbackUrl };
+    }
+    const sanitized = {
+        'api-url': urlCheck.normalized,
+        proxy: proxyCheck.normalized,
+        model: String(domDraft?.model ?? '').trim(),
+    };
+    const profilePatches = {};
+    if (liveProfile && typeof liveProfile === 'object') {
+        for (const f of ['api-url', 'proxy', 'model']) {
+            if (String(liveProfile[f] ?? '') !== sanitized[f]) {
+                profilePatches[f] = sanitized[f];
+            }
+        }
+    }
+    return { allowSave: true, reason: 'ok', sanitized, profilePatches };
+}
+
+/** Sliding-window loop detector: returns true when `profileId` exceeds `limit` heals within `windowMs`. */
+export function isHealLooping(historyMap, profileId, { now = Date.now(), limit = 3, windowMs = 20_000 } = {}) {
+    if (!historyMap || !profileId) return false;
+    const recent = (historyMap.get(profileId) ?? []).filter(t => now - t < windowMs);
+    recent.push(now);
+    historyMap.set(profileId, recent);
+    return recent.length > limit;
+}
+
+/**
+ * Decide how to reconcile a loaded connection profile against its local snapshot, DOM state,
+ * and any recent local save (`pendingCommit`), without ping-ponging across Chat-AutoBackup syncs.
+ */
+export function planProfileHeal({ liveProfile, domState = null, snapshot = null, pendingCommit = null, options = {}, healHistory = new Map() }) {
+    const {
+        autoHealCorruptedUrl = true,
+        autoHealPendingDrift = true,
+        pendingWindowMs = 60_000,
+        now = Date.now(),
+    } = options || {};
+
+    if (!liveProfile || liveProfile.mode !== 'cc') {
+        return { action: 'noop', reasons: [], profilePatches: {}, domPatches: {} };
+    }
+
+    const allowEmptyUrl = liveProfile.api !== 'custom';
+    const liveUrlCheck = inspectApiUrl(liveProfile['api-url'], { allowEmpty: allowEmptyUrl });
+
+    // Case A: Corrupted liveProfile['api-url']
+    if (!liveUrlCheck.ok) {
+        const snapValid = snapshot && inspectApiUrl(snapshot['api-url'], { allowEmpty: allowEmptyUrl }).ok;
+        if (snapValid) {
+            if (autoHealCorruptedUrl) {
+                if (isHealLooping(healHistory, liveProfile.id, { now })) {
+                    return { action: 'halt_loop', reasons: [liveUrlCheck.reason], profilePatches: {}, domPatches: {} };
+                }
+                const restored = String(snapshot['api-url'] ?? '');
+                return {
+                    action: 'heal',
+                    reasons: [liveUrlCheck.reason],
+                    profilePatches: { 'api-url': restored },
+                    domPatches: { 'api-url': restored },
+                };
+            }
+            return { action: 'prompt', reasons: [liveUrlCheck.reason], profilePatches: {}, domPatches: {} };
+        }
+        return { action: 'prompt', reasons: [liveUrlCheck.reason], profilePatches: {}, domPatches: {} };
+    }
+
+    // Case B: Clean liveProfile, no snapshot yet
+    if (!snapshot) {
+        return { action: 'capture', reasons: ['initial'], profilePatches: {}, domPatches: {} };
+    }
+
+    // Case C: Clean liveProfile differs from snapshot (Drift)
+    const liveSnap = extractProfileSnapshot(liveProfile);
+    const differs = liveSnap && GUARDED_FIELDS.some(f => String(liveSnap[f] ?? '') !== String(snapshot[f] ?? ''));
+    if (differs) {
+        const withinPending = pendingCommit
+            && pendingCommit.expected
+            && (now - Number(pendingCommit.savedAt || 0)) <= pendingWindowMs;
+        if (withinPending) {
+            const reverted = {};
+            for (const f of ['api-url', 'model', 'proxy']) {
+                if (pendingCommit.expected[f] !== undefined && String(liveProfile[f] ?? '') !== String(pendingCommit.expected[f])) {
+                    reverted[f] = String(pendingCommit.expected[f]);
+                }
+            }
+            if (Object.keys(reverted).length && autoHealPendingDrift) {
+                if (isHealLooping(healHistory, liveProfile.id, { now })) {
+                    return { action: 'halt_loop', reasons: ['reverted_after_save'], profilePatches: {}, domPatches: {} };
+                }
+                return {
+                    action: 'heal',
+                    reasons: ['reverted_after_save'],
+                    profilePatches: reverted,
+                    domPatches: { ...reverted },
+                };
+            }
+        }
+        // Legitimate external change (e.g. synced from another device via Chat-AutoBackup) -> adopt without ping-pong
+        return { action: 'capture', reasons: ['external_change'], profilePatches: {}, domPatches: {} };
+    }
+
+    // Case D: Clean liveProfile matches snapshot, but DOM inputs are stale/corrupted
+    if (domState && typeof domState === 'object') {
+        const domPatches = {};
+        if (domState.apiUrl !== undefined && String(domState.apiUrl).trim() !== String(liveProfile['api-url'] ?? '').trim()) {
+            domPatches['api-url'] = String(liveProfile['api-url'] ?? '');
+        }
+        if (domState.model !== undefined && String(domState.model).trim() !== String(liveProfile.model ?? '').trim()) {
+            domPatches.model = String(liveProfile.model ?? '');
+        }
+        if (domState.proxy !== undefined && String(domState.proxy).trim() !== String(liveProfile.proxy ?? '').trim()) {
+            domPatches.proxy = String(liveProfile.proxy ?? '');
+        }
+        if (Object.keys(domPatches).length) {
+            return { action: 'sync_dom', reasons: ['dom_stale'], profilePatches: {}, domPatches };
+        }
+    }
+
+    return { action: 'noop', reasons: [], profilePatches: {}, domPatches: {} };
+}
+
