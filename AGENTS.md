@@ -1,41 +1,57 @@
 # Preset Formatting — handoff for coding agents
 
-Repo `inathael-58/SillyTavern-PresetFormatting` (public) · SillyTavern extension · version **1.5.1** · default branch `main` · handoff written 2026-12-09.
+Repo `inathael-58/SillyTavern-PresetFormatting` (public) · SillyTavern extension · version **2.0.0** · default branch `main` · handoff updated 2026-12-20.
 
 The README is the user guide (Thai). This file is for whoever changes the code.
 
 ## What it does
 
-Lets a Chat Completion preset carry its own Reasoning Template (+ auto-parse), Start Reply With, stop strings and Regex Preset. Values live inside the preset file (`extensions.presetFormatting`) so they travel with export/rename. Also locks a chat to a preset.
+Lean Profile & Preset Guard for SillyTavern and TauriTavern:
+- Per-chat Chat Completion preset locks (`chat_metadata.presetFormatting.lockedPreset`) with anti-loop and STCL warning.
+- Preset version redirects & auto-migration on replace/rename.
+- Connection Profile Guard: URL sanity guard, iOS WebKit AutoFill hardening, pre-save force commit, safe `localStorage` snapshots (`pf_cp_snapshots_v1`), and smart auto-heal aware of Chat-AutoBackup syncs.
+- Regex script keep-on guards (scoped & preset-embedded scripts) and single-click Settings Preset cleanup from Connection Profiles (with 1-step Undo).
 
 ## Where its data lives
 
-Preset files. Chat metadata `presetFormatting` for the chat lock.
+- Extension settings (`extension_settings.preset_formatting`): toggles, redirects map, 1-step cleanup backup.
+- Chat metadata (`chat_metadata.presetFormatting.lockedPreset`): per-chat preset lock.
+- `localStorage` (`pf_cp_snapshots_v1`): allowlisted connection profile snapshots (never stores `secret-id` or API keys).
 
 ## Talks to
 
-`globalThis.PresetFormatting` (read by Alternate Universe). Docks its preset dropdown into Chat Top Bar on `ctb:ready`. Slash `/preset-lock`.
+- `globalThis.PresetFormatting` (read by Alternate Universe and Chat Top Bar v1.4.0+): `getChatLock`, `setChatLock`, `toggleChatLock`, `getChatLockState`, `applyChatLock`, `replacePreset`, `offerReplace`, `resolveRedirect`, `migratePresetReferences`, `guard`, `settings`, `VERSION`, `checkForNewVersion`, `reloadWithFreshFiles`.
+- Dispatches `pf:lock-changed` on `document` (Chat Top Bar listens to update its lock pin).
+- Listens to `chatautobackup:cp-synced` and `chatautobackup:cp-deleted` from Chat Auto Backup (v2.16.3+) to keep snapshots in sync without ping-pong.
+- Slash command `/preset-lock`.
 
 ## Files
 
-- `0001-Stop-the-chat-lock-and-regex-re-enable-from-fighting.patch` (154 lines) — Leftover patch; see Watch out.
-- `README.md` (91 lines) — User guide (Thai).
-- `index.js` (1096 lines) — Preset Formatting — SillyTavern UI extension Lets a Chat Completion preset carry its own response formatting: • Reasoning Template (+ Auto-Parse) • Start Reply With •…
-- `manifest.json` (12 lines) — ST extension manifest.
-- `style.css` (251 lines) — ---------- editor under the Chat Completion preset dropdown ----------
+- `README.md` — User guide (Thai).
+- `index.js` — Runtime glue: Chat Lock, preset redirects, Connection Profile Guard (DOM hardening, capture-phase pre-save gate, post-load verification, CAB event listeners), regex keep-on, Settings UI.
+- `lib.js` — Pure logic (no DOM, no SillyTavern imports): preset version matching/redirects and Connection Profile Guard (`GUARDED_FIELDS`, `inspectApiUrl`, `extractProfileSnapshot`, `upsertProfileSnapshot`, `removeProfileSnapshot`, `serializeSnapshots`, `parseSnapshots`, `evaluatePreSaveCommit`, `planProfileHeal`, `isHealLooping`).
+- `manifest.json` — ST extension manifest (`version: "2.0.0"`).
+- `package.json` — `npm test` runs `node --test test/*.test.mjs`.
+- `style.css` — Width-contained Settings panel styles (`contain: inline-size`) for 375px phones.
+- `test/lib.test.mjs` — Unit tests for preset version matching and redirects.
+- `test/guard.test.mjs` — Unit tests for Connection Profile Guard pure logic.
 
 ## Build, test, release
 
-- No automated tests. Check changes by reasoning and, for UI, on a phone-width screen.
+- Tests: `npm test` (runs `node --test test/*.test.mjs`). Run before every commit.
 - Release: bump `manifest.json` version **and** `const VERSION` in `index.js` together.
+- Verify `manifest.json` parses cleanly.
 
 ## Watch out
 
-- `0001-Stop-the-chat-lock-and-regex-re-enable-from-fighting.patch` at the root is a leftover from Oct 28; it no longer applies cleanly. Check with the owner before using it.
-- Card regex gets turned off on purpose when a preset's regex preset applies (see README 'ทำไม regex ของการ์ดถึงปิดเอง'). Don't 'fix' that.
+- Do not rename `MODULE = 'preset_formatting'`, `FIELD = 'presetFormatting'`, `globalThis.PresetFormatting`, or `/preset-lock` — Alternate Universe and Chat Top Bar depend on them.
+- Never store `secret-id` or API keys in `pf_cp_snapshots_v1` snapshots.
+- Clean external drift (no active `pendingCommit`) must auto-capture rather than heal, to prevent multi-device ping-pong with Chat Auto Backup.
 
 ## Latest changes (newest first)
 
+- 2026-12-20 Refactor into lean Profile and Preset Guard and remove top bar injection (2.0.0)
+- 2026-12-16 Keep new preset name on replace and auto-migrate chat locks (1.6.0)
 - 2026-12-03 Dock the preset dropdown into Chat Top Bar too (1.5.1)
 - 2026-10-29 Let a newer preset take over the old one's name (1.5.0)
 - 2026-10-28 Add files via upload

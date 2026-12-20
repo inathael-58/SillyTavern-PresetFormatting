@@ -1,27 +1,14 @@
 /*
- * Preset Formatting — SillyTavern UI extension
+ * Preset Formatting (Profile & Preset Guard) — SillyTavern UI extension
  *
- * Lets a Chat Completion preset carry its own response formatting:
- *   • Reasoning Template (+ Auto-Parse)
- *   • Start Reply With
- *   • Custom Stopping Strings
- *   • Regex Preset (which regex scripts are on)
- * and can keep character (scoped) / preset-embedded regex scripts switched on,
- * which a Regex Preset would otherwise switch off on every other card or preset.
- * The values live inside the preset file (preset.extensions.presetFormatting),
- * so they follow the preset when it is selected, renamed, "saved as" or exported.
- *
- * With formatting moved into presets, connection profiles only need to hold the
- * connection itself (source, endpoint, key, model, post-processing). To make that
- * pairing quick, a preset dropdown is added next to the connection dropdown of
- * the chat top bar (Chat Top Bar, or the older Top Info Bar extension).
- *
- * A chat can also be locked to a preset (chat_metadata.presetFormatting.lockedPreset):
- * opening the chat switches to that preset and leaves the connection alone.
- *
- * A newer version of a preset can replace an older one while keeping its own new name
- * (asked on import, or from the editor): old -> new redirects are saved so chat locks
- * auto-migrate when opened and connection profiles update right away.
+ * Lean guard for SillyTavern & TauriTavern:
+ *   • Per-chat Chat Completion preset locks (chat_metadata.presetFormatting.lockedPreset)
+ *   • Preset version redirects & auto-migration when replacing or renaming presets
+ *   • Connection Profile Guard: URL sanity guard, iOS WebKit AutoFill hardening,
+ *     pre-save force commit, safe localStorage snapshots, and smart auto-heal with
+ *     Chat-AutoBackup sync awareness (zero multi-device ping-pong)
+ *   • Regex script keep-on guards (scoped & preset-embedded scripts)
+ *   • Single-click Settings Preset cleanup from Connection Profiles (with 1-step Undo)
  */
 
 import {
@@ -33,18 +20,23 @@ import {
     resolveRedirect,
     parsePresetRenamedEvent,
     migrateProfilePresets,
+    inspectApiUrl,
+    upsertProfileSnapshot,
+    removeProfileSnapshot,
+    serializeSnapshots,
+    parseSnapshots,
+    evaluatePreSaveCommit,
+    planProfileHeal,
 } from './lib.js';
 
 const MODULE = 'preset_formatting';
 const FIELD = 'presetFormatting';
 const LOG = '[PresetFormatting]';
-const VERSION = '1.6.0'; // keep in sync with manifest.json
+const VERSION = '2.0.0'; // keep in sync with manifest.json
 const BASE_URL = new URL('.', import.meta.url);
+const SNAPSHOT_KEY = 'pf_cp_snapshots_v1';
 
 const DEFAULTS = Object.freeze({
-    enabled: true,
-    topBar: true,
-    hideStatusNarrow: true,
     notify: true,
     lastCleanup: null,
     scopedAlwaysOn: true,
@@ -52,24 +44,9 @@ const DEFAULTS = Object.freeze({
     chatLock: true,
     askOnImport: true,
     redirects: Object.freeze({}),
-});
-
-/** What a preset can carry, and the SillyTavern control each one drives. */
-const FORMAT_FIELDS = Object.freeze({
-    reasoningTemplate: { label: 'Reasoning Template', short: 'Reasoning' },
-    autoParse: { label: 'Auto-Parse (reasoning)', short: 'Auto-Parse' },
-    startReplyWith: { label: 'Start Reply With', short: 'Start Reply' },
-    stopStrings: { label: 'Custom Stopping Strings', short: 'Stop' },
-    regexPreset: { label: 'Regex Preset', short: 'Regex' },
-});
-
-/** Connection profile fields that would override what the preset sets. */
-const PROFILE_FIELDS = Object.freeze({
-    'reasoning-template': { label: 'Reasoning Template', checked: true },
-    'start-reply-with': { label: 'Start Reply With', checked: true },
-    'stop-strings': { label: 'Custom Stopping Strings', checked: false },
-    'regex-preset': { label: 'Regex Preset', checked: true },
-    'preset': { label: 'Settings Preset', checked: false },
+    profileGuard: true,
+    autoHealCorruptedUrl: true,
+    autoHealPendingDrift: true,
 });
 
 // ---------------------------------------------------------------- helpers
@@ -91,12 +68,14 @@ function settings() {
     return s;
 }
 
-const save = () => ctx().saveSettingsDebounced();
+const save = () => ctx().saveSettingsDebounced?.();
+const flushSave = () => (typeof ctx().saveSettings === 'function' ? ctx().saveSettings() : ctx().saveSettingsDebounced?.());
 
 const toast = {
     info: m => globalThis.toastr?.info(m, 'Preset Formatting'),
     ok: m => globalThis.toastr?.success(m, 'Preset Formatting'),
     warn: m => globalThis.toastr?.warning(m, 'Preset Formatting'),
+    err: m => globalThis.toastr?.error(m, 'Preset Formatting'),
 };
 
 function debounce(fn, ms) {
@@ -106,15 +85,11 @@ function debounce(fn, ms) {
 
 /*
  * Both the chat lock and "keep regex scripts on" end in a chat reload, and a reload is what triggers
- * them. If something else keeps undoing what they did (Character Locks, a connection profile that
- * carries a preset or a Regex Preset, a preset script…), the two sides take turns forever: every round
- * writes the card or switches the preset and re-renders the whole chat, and the page freezes (on a
- * phone it never recovers). Allow a few rounds per chat, then stop and say so.
+ * them. Allow a few rounds per chat within LOOP_WINDOW_MS, then stop and warn instead of freezing.
  */
 const LOOP_WINDOW_MS = 20_000;
 const LOOP_MAX_ROUNDS = 3;
 
-/** Record one round for `key`; true when it is more than LOOP_MAX_ROUNDS within LOOP_WINDOW_MS. */
 function looping(log, key) {
     const now = Date.now();
     const recent = (log.get(key) ?? []).filter(t => now - t < LOOP_WINDOW_MS);
@@ -123,157 +98,21 @@ function looping(log, key) {
     return recent.length > LOOP_MAX_ROUNDS;
 }
 
-const isChatCompletion = () => ctx().mainApi === 'openai';
+const isChatCompletion = () => (ctx().mainApi ?? $id('main_api')?.value) === 'openai';
 const presetManager = () => ctx().getPresetManager?.('openai') ?? null;
-const presetSelect = () => /** @type {HTMLSelectElement|null} */ ($id('settings_preset_openai'));
-const currentPresetName = () => presetManager()?.getSelectedPresetName() ?? '';
+const currentPresetName = () => presetManager()?.getSelectedPresetName?.() ?? '';
+const ccProfiles = () => (ctx().extensionSettings?.connectionManager?.profiles ?? []).filter(p => p && p.mode === 'cc');
 
-// ---------------------------------------------------------------- stored format
-
-/** Keep only known, well-typed fields. A missing field means "leave it as it is". */
-function normalize(raw) {
-    const out = {};
-    if (!raw || typeof raw !== 'object') return out;
-    if (typeof raw.reasoningTemplate === 'string' && raw.reasoningTemplate) out.reasoningTemplate = raw.reasoningTemplate;
-    if (typeof raw.autoParse === 'boolean') out.autoParse = raw.autoParse;
-    if (typeof raw.startReplyWith === 'string') out.startReplyWith = raw.startReplyWith;
-    if (typeof raw.stopStrings === 'string') out.stopStrings = raw.stopStrings;
-    if (typeof raw.regexPreset === 'string' && raw.regexPreset) {
-        out.regexPreset = raw.regexPreset;
-        // The name is kept too: ids differ on another install, so a shared preset falls back to the name.
-        if (typeof raw.regexPresetName === 'string' && raw.regexPresetName) out.regexPresetName = raw.regexPresetName;
-    }
-    return out;
+function activeCcProfile() {
+    const cm = ctx().extensionSettings?.connectionManager;
+    const id = cm?.selectedProfile ?? $id('connection_profiles')?.value;
+    if (!id) return null;
+    const p = (cm?.profiles ?? []).find(x => x?.id === id);
+    return p && p.mode === 'cc' ? p : null;
 }
-
-function readFormat(name = currentPresetName()) {
-    try {
-        return normalize(presetManager()?.readPresetExtensionField({ name, path: FIELD }));
-    } catch (e) {
-        console.warn(LOG, 'read failed', e);
-        return {};
-    }
-}
-
-async function writeFormat(fmt) {
-    const pm = presetManager();
-    if (!pm) return;
-    const clean = normalize(fmt);
-    try {
-        // Saves into the current settings AND the preset file, no need to press "Update preset".
-        await pm.writePresetExtensionField({ path: FIELD, value: Object.keys(clean).length ? clean : null });
-    } catch (e) {
-        console.error(LOG, 'write failed', e);
-        toast.warn('บันทึกลง preset ไม่สำเร็จ ดู console');
-    }
-}
-
-// ---------------------------------------------------------------- live values (what SillyTavern is using now)
-
-const live = {
-    reasoningTemplate: () => String($id('reasoning_select')?.value ?? ''),
-    autoParse: () => !!(/** @type {HTMLInputElement} */ ($id('reasoning_auto_parse'))?.checked),
-    startReplyWith: () => String(/** @type {HTMLTextAreaElement} */ ($id('start_reply_with'))?.value ?? ''),
-    stopStrings: () => String(/** @type {HTMLTextAreaElement} */ ($id('custom_stopping_strings'))?.value ?? ''),
-    regexPreset: () => String(/** @type {HTMLSelectElement} */ ($id('regex_presets'))?.value ?? ''),
-};
-
-/** Regex presets saved in the Regex extension: [{ id, name, ... }] */
-const regexPresets = () => (Array.isArray(ctx().extensionSettings.regex_presets) ? ctx().extensionSettings.regex_presets : []);
-const hasRegexPresets = () => !!$id('regex_presets');
-
-/** Find the stored regex preset by id, or by name when the id is unknown here. */
-function findRegexPreset(fmt) {
-    const list = regexPresets();
-    return list.find(p => p.id === fmt.regexPreset)
-        ?? (fmt.regexPresetName ? list.find(p => p.name === fmt.regexPresetName) : null)
-        ?? null;
-}
-
-const reasoningTemplateNames = () => [...($id('reasoning_select')?.options ?? [])].map(o => o.value).filter(Boolean);
-
-/**
- * Push a format into SillyTavern's own controls (their handlers update power_user and save).
- * @returns {string[]} labels of what was set
- */
-function applyFormat(fmt) {
-    const done = [];
-    if (fmt.reasoningTemplate !== undefined) {
-        if (!reasoningTemplateNames().includes(fmt.reasoningTemplate)) {
-            toast.warn(`ไม่พบ Reasoning Template “${esc(fmt.reasoningTemplate)}” (ถูกลบหรือเปลี่ยนชื่อ?)`);
-        } else {
-            if (live.reasoningTemplate() !== fmt.reasoningTemplate) $('#reasoning_select').val(fmt.reasoningTemplate).trigger('change');
-            done.push(fmt.reasoningTemplate);
-        }
-    }
-    if (fmt.autoParse !== undefined) {
-        if (live.autoParse() !== fmt.autoParse) $('#reasoning_auto_parse').prop('checked', fmt.autoParse).trigger('change');
-        done.push(`Auto-Parse ${fmt.autoParse ? 'เปิด' : 'ปิด'}`);
-    }
-    if (fmt.startReplyWith !== undefined) {
-        if (live.startReplyWith() !== fmt.startReplyWith) $('#start_reply_with').val(fmt.startReplyWith).trigger('input');
-        done.push(fmt.startReplyWith ? 'Start Reply With' : 'Start Reply With (ว่าง)');
-    }
-    if (fmt.stopStrings !== undefined) {
-        if (live.stopStrings() !== fmt.stopStrings) $('#custom_stopping_strings').val(fmt.stopStrings).trigger('input');
-        done.push('Stop Strings');
-    }
-    if (fmt.regexPreset !== undefined && hasRegexPresets()) {
-        const rp = findRegexPreset(fmt);
-        const cmd = ctx().SlashCommandParser?.commands?.['regex-preset'];
-        if (!rp) {
-            toast.warn(`ไม่พบ Regex Preset “${esc(fmt.regexPresetName ?? fmt.regexPreset)}” (ถูกลบหรือเปลี่ยนชื่อ?)`);
-        } else if (cmd) {
-            // Re-applied on every switch, like a connection profile does: the regex preset also decides
-            // which of the newly selected preset's own regex scripts are on.
-            Promise.resolve(cmd.callback({ quiet: 'true' }, rp.id)).catch(err => console.error(LOG, 'regex preset', err));
-            done.push(`Regex: ${rp.name}`);
-        }
-    }
-    return done;
-}
-
-function summaryOf(fmt) {
-    const parts = [];
-    if (fmt.reasoningTemplate !== undefined) parts.push(fmt.reasoningTemplate);
-    if (fmt.autoParse !== undefined) parts.push(`Auto-Parse ${fmt.autoParse ? 'เปิด' : 'ปิด'}`);
-    if (fmt.startReplyWith !== undefined) parts.push(FORMAT_FIELDS.startReplyWith.short);
-    if (fmt.stopStrings !== undefined) parts.push(FORMAT_FIELDS.stopStrings.short);
-    if (fmt.regexPreset !== undefined) parts.push(`Regex: ${findRegexPreset(fmt)?.name ?? fmt.regexPresetName ?? '?'}`);
-    return parts.join(' · ');
-}
-
-// ---------------------------------------------------------------- preset change
-
-async function onPresetChanged(e) {
-    if (e?.apiId && e.apiId !== 'openai') return;
-    syncTopBar();
-    syncLockUi();
-    renderEditor();
-    const name = e?.name ?? currentPresetName();
-    if (pendingImport) {
-        const fresh = Date.now() - pendingImport.at < 30_000;
-        pendingImport = null;
-        // Not awaited: SillyTavern waits for PRESET_CHANGED handlers before the import is done.
-        if (fresh) setTimeout(() => offerReplace(name, { imported: true }), 0);
-    }
-    if (!settings().enabled) return;
-    const fmt = readFormat(name);
-    if (!Object.keys(fmt).length) return;
-    const done = applyFormat(fmt);
-    if (done.length && settings().notify) toast.info(`${esc(name)} → ${esc(done.join(' · '))}`);
-}
-
-// ---------------------------------------------------------------- newer version of a preset
-//
-// A preset update usually arrives as a file with another name ("Kyoto RP v2"). Instead of stuffing
-// the new content under the old name (which leaves a confusing old version name in the list), we
-// keep the new name, copy over any formatting from the old preset, optionally remove the old one,
-// and record `oldName -> newName` so chat locks auto-migrate when opened and connection profiles
-// update right away.
 
 function downloadJson(obj, fileName) {
-    const url = URL.createObjectURL(new Blob([JSON.stringify(obj, null, 4)], { type: 'application/json' }));
+    const url = URL.createObjectURL(new Blob([JSON.stringify(obj, null, 2)], { type: 'application/json' }));
     const a = Object.assign(document.createElement('a'), { href: url, download: fileName });
     document.body.append(a);
     a.click();
@@ -281,11 +120,29 @@ function downloadJson(obj, fileName) {
     setTimeout(() => URL.revokeObjectURL(url), 10_000);
 }
 
-/**
- * Record `oldName -> newName` and update references we can reach immediately
- * (connection profiles and the currently open chat's lock). Other chats migrate
- * automatically when they are opened.
- */
+// ---------------------------------------------------------------- preset change & version redirects
+
+let pendingImport = null; // { at } between OAI_PRESET_IMPORT_READY and PRESET_CHANGED
+
+async function onPresetChanged(e) {
+    if (e?.apiId && e.apiId !== 'openai') return;
+    syncLockUi();
+    const name = e?.name ?? currentPresetName();
+    if (pendingImport) {
+        const fresh = Date.now() - pendingImport.at < 30_000;
+        pendingImport = null;
+        if (fresh) setTimeout(() => offerReplace(name, { imported: true }), 0);
+    }
+}
+
+function onPresetImportReady(e) {
+    const pm = presetManager();
+    const name = String(e?.presetName ?? '');
+    if (!pm || !name || !e?.data || typeof e.data !== 'object') return;
+    if (pm.findPreset(name) !== undefined) return;
+    if (settings().askOnImport) pendingImport = { at: Date.now() };
+}
+
 async function migratePresetReferences(oldName, newName) {
     const s = settings();
     s.redirects = setRedirect(s.redirects, oldName, newName);
@@ -304,34 +161,20 @@ async function migratePresetReferences(oldName, newName) {
 
 /**
  * Make `newName` replace `oldName` while keeping `newName`'s name.
- * @param {{ keepFormat?: boolean, deleteOld?: boolean, backup?: boolean }} opts
+ * @param {{ deleteOld?: boolean, backup?: boolean }} opts
  */
-async function replacePreset(oldName, newName, { keepFormat = true, deleteOld = true, backup = false } = {}) {
+async function replacePreset(oldName, newName, { deleteOld = true, backup = false } = {}) {
     if (!oldName || !newName || oldName === newName) return;
     const pm = presetManager();
-    const { presets, preset_names } = pm.getPresetList();
+    const { preset_names } = pm.getPresetList();
     const fresh = pm.getCompletionPresetByName(newName);
     const old = pm.getCompletionPresetByName(oldName);
     if (!fresh || !old || preset_names[newName] === undefined) throw new Error(`preset not found: ${!fresh ? newName : oldName}`);
     if (backup) downloadJson(old, `${oldName} (ก่อนแทนที่).json`);
 
-    const oldFmt = readFormat(oldName);
-    let copiedFmt = false;
-    if (keepFormat && Object.keys(oldFmt).length) {
-        const body = structuredClone(fresh);
-        body.extensions = { ...(body.extensions && typeof body.extensions === 'object' ? body.extensions : {}), [FIELD]: oldFmt };
-        await pm.savePreset(newName, body, { skipUpdate: true });
-        presets[preset_names[newName]] = body;
-        copiedFmt = true;
-    }
-
-    // Make sure the new preset (not the old one) is selected before deleting the old preset,
-    // so SillyTavern does not jump to the first preset in the list.
     const cur = currentPresetName();
     if (cur === oldName) {
         await pm.selectPreset(pm.findPreset(newName));
-    } else if (cur === newName && copiedFmt && settings().enabled) {
-        applyFormat(oldFmt);
     }
 
     if (deleteOld) {
@@ -340,18 +183,16 @@ async function replacePreset(oldName, newName, { keepFormat = true, deleteOld = 
     }
 
     await migratePresetReferences(oldName, newName);
-    syncTopBar();
     syncLockUi();
-    renderEditor();
     toast.ok(deleteOld
         ? `แทนที่ “${esc(oldName)}” ด้วย “${esc(newName)}” แล้ว · แชทที่ล็อกชื่อเดิมจะย้ายตามอัตโนมัติ`
         : `เชื่อม “${esc(oldName)}” → “${esc(newName)}” แล้ว · แชทที่ล็อกชื่อเดิมจะย้ายตามอัตโนมัติ`);
 }
 
-/** Ask which existing preset `newName` is a newer version of, then replace it. */
 async function offerReplace(newName, { imported = false } = {}) {
     const pm = presetManager();
     if (!pm || !isChatCompletion()) return;
+    if (!newName) { toast.info('เลือก Chat Completion preset ก่อน'); return; }
     const { Popup, POPUP_TYPE, POPUP_RESULT } = ctx();
     const names = pm.getAllPresets().filter(n => n && n !== newName);
     if (!names.length) {
@@ -359,7 +200,6 @@ async function offerReplace(newName, { imported = false } = {}) {
         return;
     }
     const guess = guessOlder(newName, names);
-    const hasNewFmt = Object.keys(readFormat(newName)).length > 0;
 
     const box = document.createElement('div');
     box.className = 'pf_replace';
@@ -370,28 +210,16 @@ async function offerReplace(newName, { imported = false } = {}) {
             <option value="">— ไม่ใช่ เก็บเป็น preset แยก —</option>
             ${names.map(n => `<option value="${esc(n)}"${n === guess ? ' selected' : ''}>${esc(n)}</option>`).join('')}
         </select>
-        <label class="checkbox_label"><input type="checkbox" class="pf_replace_fmt"${hasNewFmt ? '' : ' checked'}> ใช้รูปแบบประจำ preset ของตัวเก่าต่อ <small class="pf_replace_fmt_sum"></small></label>
         <label class="checkbox_label"><input type="checkbox" class="pf_replace_del" checked> ลบตัวเก่าออกจากรายการ</label>
         <label class="checkbox_label"><input type="checkbox" class="pf_replace_backup"> ดาวน์โหลดไฟล์ตัวเก่าเก็บไว้ก่อน</label>
         <small class="pf_note">ล็อกแชทที่ชี้ไปตัวเก่าจะอัปเดตเป็นชื่อใหม่ให้อัตโนมัติเมื่อเปิดแชท · connection profile ที่อ้างชื่อเก่าจะอัปเดตให้ทันที</small>`;
     const sel = /** @type {HTMLSelectElement} */ (box.querySelector('.pf_replace_old'));
-    const fmtRow = box.querySelector('.pf_replace_fmt').closest('label');
-    const syncFmt = () => {
-        const sum = sel.value ? summaryOf(readFormat(sel.value)) : '';
-        fmtRow.hidden = !sum;
-        box.querySelector('.pf_replace_fmt_sum').textContent = sum
-            ? `(${sum}${hasNewFmt ? ' · ตัวใหม่มีรูปแบบของตัวเองอยู่แล้ว' : ''})`
-            : '';
-    };
-    sel.addEventListener('change', syncFmt);
-    syncFmt();
 
     const res = await new Popup(box, POPUP_TYPE.CONFIRM, '', { okButton: 'แทนที่ตัวเก่า', cancelButton: 'ไม่ต้อง' }).show();
     const oldName = sel.value;
     if (res !== POPUP_RESULT.AFFIRMATIVE || !oldName) return;
     try {
         await replacePreset(oldName, newName, {
-            keepFormat: !!(/** @type {HTMLInputElement} */ (box.querySelector('.pf_replace_fmt')).checked),
             deleteOld: !!(/** @type {HTMLInputElement} */ (box.querySelector('.pf_replace_del')).checked),
             backup: !!(/** @type {HTMLInputElement} */ (box.querySelector('.pf_replace_backup')).checked),
         });
@@ -401,295 +229,54 @@ async function offerReplace(newName, { imported = false } = {}) {
     }
 }
 
-let pendingImport = null; // { at } between OAI_PRESET_IMPORT_READY and the PRESET_CHANGED that follows it
-
-function onPresetImportReady(e) {
-    const pm = presetManager();
-    const name = String(e?.presetName ?? '');
-    if (!pm || !name || !e?.data || typeof e.data !== 'object') return;
-    if (pm.findPreset(name) !== undefined) {
-        // Overwriting a preset of the same name: an update made without this extension has no formatting, keep ours.
-        const oldFmt = readFormat(name);
-        if (Object.keys(oldFmt).length && !Object.keys(normalize(e.data.extensions?.[FIELD])).length) {
-            e.data.extensions = { ...(e.data.extensions && typeof e.data.extensions === 'object' ? e.data.extensions : {}), [FIELD]: oldFmt };
-            toast.info(`เก็บรูปแบบประจำ preset ของ “${esc(name)}” ไว้ให้แล้ว`);
-        }
-        return;
+async function onPresetRenamed(e, arg2) {
+    const info = parsePresetRenamedEvent(e, arg2);
+    if (info) {
+        try { await migratePresetReferences(info.oldName, info.newName); }
+        catch (err) { console.error(LOG, 'preset rename migrate', err); }
     }
-    if (settings().askOnImport) pendingImport = { at: Date.now() };
-}
-
-// ---------------------------------------------------------------- editor under the preset dropdown
-
-let editor = null;
-let editorBusy = false; // true while we fill the editor from data, so its change handlers stay quiet
-
-function buildEditor() {
-    if (editor?.isConnected) return true;
-    const row = presetSelect()?.closest('.flex-container');
-    if (!row) return false;
-
-    editor = document.createElement('div');
-    editor.id = 'pf_editor';
-    editor.className = 'inline-drawer pf_editor';
-    editor.innerHTML = `
-        <div class="inline-drawer-toggle inline-drawer-header pf_head">
-            <span class="pf_title"><i class="fa-solid fa-brain"></i> <b>รูปแบบประจำ preset</b></span>
-            <small id="pf_summary" class="pf_summary"></small>
-            <div class="inline-drawer-icon fa-solid fa-circle-chevron-down down"></div>
-        </div>
-        <div class="inline-drawer-content">
-            <small class="pf_note">ติ๊กค่าที่ preset นี้ต้องใช้ — ทุกครั้งที่เลือก preset นี้ ค่าที่ติ๊กจะถูกตั้งให้อัตโนมัติ ที่ไม่ติ๊กจะไม่ถูกแตะ · บันทึกลงไฟล์ preset ทันที ไม่ต้องกด Update</small>
-            <div class="pf_row" data-f="reasoningTemplate">
-                <label class="checkbox_label"><input type="checkbox" class="pf_on"> Reasoning Template</label>
-                <select id="pf_reasoning" class="text_pole pf_val"></select>
-            </div>
-            <div class="pf_row" data-f="autoParse">
-                <label class="checkbox_label"><input type="checkbox" class="pf_on"> Auto-Parse</label>
-                <select id="pf_autoparse" class="text_pole pf_val">
-                    <option value="true">เปิด — แยกส่วนคิดออกจากคำตอบ</option>
-                    <option value="false">ปิด</option>
-                </select>
-            </div>
-            <div class="pf_row pf_row_text" data-f="startReplyWith">
-                <label class="checkbox_label"><input type="checkbox" class="pf_on"> Start Reply With</label>
-                <textarea id="pf_startreply" class="text_pole textarea_compact pf_val" rows="2" placeholder="(ว่าง = ล้างค่า Start Reply With)"></textarea>
-            </div>
-            <div class="pf_row pf_row_text" data-f="stopStrings">
-                <label class="checkbox_label"><input type="checkbox" class="pf_on"> Stop Strings</label>
-                <textarea id="pf_stop" class="text_pole textarea_compact pf_val" rows="2" placeholder='["\\n{{user}}:"]'></textarea>
-            </div>
-            <div class="pf_row" data-f="regexPreset">
-                <label class="checkbox_label"><input type="checkbox" class="pf_on"> Regex Preset</label>
-                <select id="pf_regexpreset" class="text_pole pf_val"></select>
-            </div>
-            <div class="pf_btns">
-                <div id="pf_capture" class="menu_button" title="ติ๊กทุกช่องแล้วใส่ค่าที่ SillyTavern ใช้อยู่ตอนนี้"><i class="fa-solid fa-camera"></i> ดึงค่าที่ใช้อยู่</div>
-                <div id="pf_clear" class="menu_button" title="เลิกให้ preset นี้กำหนดค่าใด ๆ"><i class="fa-solid fa-eraser"></i> ล้าง</div>
-                <div id="pf_replace" class="menu_button" title="ให้ preset นี้มาแทนตัวเก่าโดยคงชื่อใหม่ไว้ ล็อกแชทเดิมจะย้ายตามอัตโนมัติ"><i class="fa-solid fa-code-compare"></i> เป็นเวอร์ชันใหม่ของ…</div>
-            </div>
-            <small id="pf_editor_warn" class="pf_warn"></small>
-        </div>`;
-    row.insertAdjacentElement('afterend', editor);
-
-    editor.querySelectorAll('.pf_row').forEach(r => {
-        const f = r.dataset.f;
-        const on = /** @type {HTMLInputElement} */ (r.querySelector('.pf_on'));
-        const val = /** @type {HTMLInputElement} */ (r.querySelector('.pf_val'));
-        on.addEventListener('change', () => {
-            if (editorBusy) return;
-            if (on.checked) setValueInput(f, val, live[f]()); // start from what is in use now
-            commitEditor({ applyField: on.checked ? f : null });
-        });
-        const onValue = () => { if (!editorBusy && on.checked) commitEditor({ applyField: f }); };
-        if (val.tagName === 'TEXTAREA') {
-            const commitSoon = debounce(onValue, 500);
-            val.addEventListener('input', () => { validateStop(); commitSoon(); });
-            val.addEventListener('blur', onValue);
-        } else {
-            val.addEventListener('change', onValue);
-        }
-    });
-    $id('pf_capture').addEventListener('click', () => {
-        const fmt = {};
-        for (const f of Object.keys(FORMAT_FIELDS)) fmt[f] = live[f]();
-        if (!fmt.reasoningTemplate) delete fmt.reasoningTemplate;
-        fmt.regexPresetName = regexPresets().find(p => p.id === fmt.regexPreset)?.name;
-        if (!fmt.regexPresetName) delete fmt.regexPreset; // no regex presets saved yet
-        fillEditor(normalize(fmt));
-        commitEditor({});
-        toast.ok(`จำค่าปัจจุบันไว้ใน “${esc(currentPresetName())}” แล้ว`);
-    });
-    $id('pf_clear').addEventListener('click', () => {
-        fillEditor({});
-        commitEditor({});
-    });
-    $id('pf_replace').addEventListener('click', () => offerReplace(currentPresetName()));
-
-    // Keep the template list in step with SillyTavern's (templates can be added/renamed/deleted).
-    const rs = $id('reasoning_select');
-    if (rs) new MutationObserver(() => renderEditor()).observe(rs, { childList: true });
-    return true;
-}
-
-function setValueInput(f, el, v) {
-    if (f === 'autoParse') el.value = v ? 'true' : 'false';
-    else el.value = String(v ?? '');
-    if (el.tagName === 'TEXTAREA') autoHeight(el);
-}
-
-function autoHeight(el) {
-    el.style.height = 'auto';
-    el.style.height = `${Math.min(200, el.scrollHeight + 2)}px`;
-}
-
-/** Editor → stored format. */
-function editorFormat() {
-    const fmt = {};
-    editor.querySelectorAll('.pf_row').forEach(r => {
-        const f = r.dataset.f;
-        if (!r.querySelector('.pf_on').checked) return;
-        const v = r.querySelector('.pf_val').value;
-        fmt[f] = f === 'autoParse' ? v === 'true' : v;
-    });
-    if (fmt.regexPreset) fmt.regexPresetName = regexPresets().find(p => p.id === fmt.regexPreset)?.name ?? readFormat().regexPresetName;
-    return normalize(fmt);
-}
-
-/** Stored format → editor. */
-function fillEditor(fmt) {
-    editorBusy = true;
-    try {
-        const sel = /** @type {HTMLSelectElement} */ ($id('pf_reasoning'));
-        const names = reasoningTemplateNames();
-        const wanted = fmt.reasoningTemplate;
-        const list = wanted && !names.includes(wanted) ? [...names, wanted] : names;
-        sel.innerHTML = list.map(n => `<option value="${esc(n)}">${esc(n)}${names.includes(n) ? '' : ' (หาไม่พบ)'}</option>`).join('');
-
-        // Regex presets: show by name, store by id. A stored one that no longer exists stays visible as "(หาไม่พบ)".
-        const rsel = /** @type {HTMLSelectElement} */ ($id('pf_regexpreset'));
-        const found = fmt.regexPreset !== undefined ? findRegexPreset(fmt) : null;
-        if (found) fmt = { ...fmt, regexPreset: found.id };
-        const opts = regexPresets().map(p => `<option value="${esc(p.id)}">${esc(p.name)}</option>`);
-        if (fmt.regexPreset !== undefined && !found) opts.push(`<option value="${esc(fmt.regexPreset)}">${esc(fmt.regexPresetName ?? fmt.regexPreset)} (หาไม่พบ)</option>`);
-        rsel.innerHTML = opts.join('') || '<option value="">(ยังไม่มี Regex Preset)</option>';
-        rsel.closest('.pf_row').hidden = !hasRegexPresets();
-
-        editor.querySelectorAll('.pf_row').forEach(r => {
-            const f = r.dataset.f;
-            const has = fmt[f] !== undefined;
-            r.querySelector('.pf_on').checked = has;
-            r.classList.toggle('pf_off', !has);
-            setValueInput(f, r.querySelector('.pf_val'), has ? fmt[f] : live[f]());
-        });
-    } finally {
-        editorBusy = false;
-    }
-    validateStop();
-    $id('pf_summary').textContent = summaryOf(fmt) || 'ไม่ได้กำหนด';
-}
-
-async function commitEditor({ applyField = null }) {
-    const fmt = editorFormat();
-    editor.querySelectorAll('.pf_row').forEach(r => r.classList.toggle('pf_off', fmt[r.dataset.f] === undefined));
-    $id('pf_summary').textContent = summaryOf(fmt) || 'ไม่ได้กำหนด';
-    // Make what you see what is in use: the edited preset is the selected one.
-    if (settings().enabled) {
-        if (applyField && fmt[applyField] !== undefined) applyFormat({ [applyField]: fmt[applyField] });
-        else if (!applyField) applyFormat(fmt);
-    }
-    await writeFormat(fmt);
-}
-
-function validateStop() {
-    const el = /** @type {HTMLTextAreaElement} */ ($id('pf_stop'));
-    const warn = $id('pf_editor_warn');
-    if (!el || !warn) return;
-    const on = el.closest('.pf_row').querySelector('.pf_on').checked;
-    let bad = false;
-    if (on && el.value.trim()) {
-        try { bad = !Array.isArray(JSON.parse(el.value)); } catch { bad = true; }
-    }
-    el.classList.toggle('pf_bad', bad);
-    warn.textContent = bad ? 'Stopping Strings ต้องเป็น JSON array เช่น ["\\n{{user}}:"]' : '';
-}
-
-let regexListObserved = false;
-
-function renderEditor() {
-    if (!buildEditor()) return;
-    // The Regex extension builds its preset list later than we start; watch it once it exists.
-    const rp = $id('regex_presets');
-    if (rp && !regexListObserved) {
-        regexListObserved = true;
-        new MutationObserver(() => renderEditor()).observe(rp, { childList: true });
-    }
-    fillEditor(readFormat());
-}
-
-// ---------------------------------------------------------------- preset dropdown in the Chat Top Info Bar
-
-let tbIcon = null;
-let tbSelect = null;
-let tbLock = null;
-
-function buildTopBar() {
-    const host = $id('extensionConnectionProfiles');
-    if (!host) return false;
-    if (!tbSelect) {
-        tbIcon = document.createElement('i');
-        tbIcon.id = 'pf_tb_icon';
-        tbIcon.className = 'fa-fw fa-solid fa-sliders';
-        tbIcon.title = 'Chat Completion preset';
-        tbSelect = document.createElement('select');
-        tbSelect.id = 'pf_tb_preset';
-        tbSelect.title = 'สลับ Chat Completion preset';
-        tbSelect.addEventListener('change', async () => {
-            const pm = presetManager();
-            if (!pm || !tbSelect.value) return;
-            await pm.selectPreset(tbSelect.value);
-        });
-        tbLock = document.createElement('i');
-        tbLock.id = 'pf_tb_lock';
-        tbLock.className = 'fa-fw fa-solid fa-thumbtack';
-        tbLock.setAttribute('role', 'button');
-        tbLock.tabIndex = 0;
-        tbLock.addEventListener('click', () => toggleChatLock());
-        tbLock.addEventListener('keydown', e => { if (e.key === 'Enter' || e.key === ' ') { e.preventDefault(); toggleChatLock(); } });
-    }
-    if (!host.contains(tbSelect)) host.prepend(tbIcon, tbSelect, tbLock);
-    syncTopBar();
-    return true;
-}
-
-function syncTopBar() {
-    if (!tbSelect) return;
-    const main = presetSelect();
-    const show = !!settings().topBar && !!main && isChatCompletion();
-    tbSelect.hidden = !show;
-    tbIcon.hidden = !show;
-    tbSelect.closest('#extensionConnectionProfiles')?.classList.toggle('pf_has_preset', show);
     syncLockUi();
-    if (!show) return;
-    if (tbSelect.innerHTML !== main.innerHTML) tbSelect.innerHTML = main.innerHTML;
-    tbSelect.value = main.value;
-    const name = main.selectedOptions[0]?.textContent ?? '';
-    const fmt = readFormat(name);
-    tbSelect.title = `Preset: ${name}${Object.keys(fmt).length ? `\nรูปแบบ: ${summaryOf(fmt)}` : ''}`;
-}
-
-function watchForTopBar() {
-    // Chat Top Bar (the replacement for Top Info Bar) announces every time it builds its bar,
-    // including after a later rebuild, so the preset dropdown docks again without polling.
-    if (!watchForTopBar.bound) {
-        watchForTopBar.bound = true;
-        document.addEventListener('ctb:ready', () => { buildTopBar(); renderSettingsState(); });
-    }
-    if (buildTopBar()) return;
-    const obs = new MutationObserver(() => { if (buildTopBar()) obs.disconnect(); });
-    obs.observe(document.body, { childList: true, subtree: true });
-    setTimeout(() => obs.disconnect(), 60000); // Top Info Bar not installed — stop looking
-}
-
-function applyBodyClasses() {
-    const s = settings();
-    document.body.classList.toggle('pf_hide_status_narrow', !!s.hideStatusNarrow);
+    renderSettingsState();
 }
 
 // ---------------------------------------------------------------- per-chat preset lock
-
-/*
- * chat_metadata.presetFormatting.lockedPreset holds the preset a chat is locked to. Opening the chat
- * (or reloading it) switches to that preset; the connection profile is not touched. The lock stays
- * put when the preset is changed by hand, until it is re-locked or unlocked. Branches copy
- * chat_metadata, so a branch starts with its parent's lock (Alternate Universe re-points it).
- */
 
 const hasChat = () => !!ctx().chatId;
 
 function chatLock() {
     const v = ctx().chatMetadata?.[FIELD]?.lockedPreset;
     return typeof v === 'string' ? v : '';
+}
+
+function getChatLockState() {
+    const enabled = !!settings().chatLock;
+    const chatOpen = hasChat();
+    const cc = isChatCompletion();
+    const rawLock = chatLock();
+    const resolvedLock = rawLock ? (resolveRedirect(rawLock, settings().redirects) || rawLock) : '';
+    const cur = currentPresetName();
+    let state = 'off';
+    if (enabled && chatOpen && cc) {
+        if (!rawLock) state = 'unlocked';
+        else if (resolvedLock === cur) state = 'matched';
+        else if (presetManager()?.findPreset(resolvedLock) == null) state = 'missing';
+        else state = 'mismatch';
+    }
+    return {
+        enabled,
+        hasChat: chatOpen,
+        isChatCompletion: cc,
+        lockedPreset: rawLock,
+        resolvedPreset: resolvedLock,
+        currentPreset: cur,
+        state,
+    };
+}
+
+function emitLockChanged() {
+    try {
+        document.dispatchEvent(new CustomEvent('pf:lock-changed', { detail: getChatLockState() }));
+    } catch { /* ignore listener errors */ }
 }
 
 /** @param {string} name preset to lock the open chat to, '' to unlock */
@@ -742,10 +329,9 @@ async function toggleChatLock() {
 }
 
 let lockWarned = '';
-const lockRounds = new Map(); // chat|preset -> times we switched to the locked preset (see looping)
+const lockRounds = new Map();
 let lockFightWarned = '';
 
-/** Switch to the open chat's locked preset, auto-migrating replaced/renamed presets along the way. */
 async function applyChatLock() {
     syncLockUi();
     if (!settings().chatLock || !isChatCompletion()) return;
@@ -788,7 +374,6 @@ async function applyChatLock() {
         if (settings().notify) toast.info(`อัปเดตล็อกแชทจาก “${esc(rawName)}” → “${esc(name)}” แล้ว`);
     }
     if (name === currentPresetName()) return;
-    // Back on another preset again right after we switched: something else is choosing presets for this chat.
     if (looping(lockRounds, key)) {
         if (lockFightWarned !== key) {
             lockFightWarned = key;
@@ -802,47 +387,29 @@ async function applyChatLock() {
     await pm.selectPreset(value);
 }
 
-// A chat reload (Regex Preset, other extensions) fires CHAT_CHANGED again; coalesce the bursts.
 const applyChatLockSoon = debounce(() => applyChatLock().catch(e => console.error(LOG, 'chat lock', e)), 150);
-
-/** Character Locks (STCL) also switches presets per chat; with both on, they undo each other. */
-const stclChatMemory = () => !!ctx().extensionSettings.STCL?.moduleSettings?.enableChatMemory;
-
-function lockState() {
-    const lock = chatLock();
-    const cur = currentPresetName();
-    if (!lock) return { cls: 'pf_lock_off', title: `ล็อก “${cur}” ไว้กับแชทนี้`, text: 'แชทนี้ไม่ได้ล็อก preset' };
-    if (lock === cur) return { cls: 'pf_lock_on', title: `แชทนี้ล็อกไว้กับ “${lock}” · แตะเพื่อปลดล็อก`, text: `แชทนี้ล็อกไว้กับ <b>${esc(lock)}</b>` };
-    return {
-        cls: 'pf_lock_diff',
-        title: `แชทนี้ล็อกไว้กับ “${lock}” แต่ตอนนี้ใช้ “${cur}” · แตะเพื่อล็อกเป็น “${cur}”`,
-        text: `แชทนี้ล็อกไว้กับ <b>${esc(lock)}</b> แต่ตอนนี้ใช้ <b>${esc(cur)}</b>`,
-    };
-}
+const stclChatMemory = () => !!ctx().extensionSettings?.STCL?.moduleSettings?.enableChatMemory;
 
 function syncLockUi() {
-    const show = !!settings().chatLock && hasChat() && isChatCompletion();
-    const st = show ? lockState() : null;
-    if (tbLock) {
-        tbLock.hidden = !show || !!tbSelect?.hidden;
-        tbLock.classList.remove('pf_lock_off', 'pf_lock_on', 'pf_lock_diff');
-        if (st) {
-            tbLock.classList.add(st.cls);
-            tbLock.title = st.title;
-        }
-    }
+    const st = getChatLockState();
+    const show = st.state !== 'off';
     const row = $id('pf_lock_row');
     if (row) {
         row.hidden = !show;
-        if (st) {
-            $id('pf_lock_state').innerHTML = st.text;
-            $id('pf_lock_toggle').innerHTML = st.cls === 'pf_lock_on'
+        if (show) {
+            let text = 'แชทนี้ไม่ได้ล็อก preset';
+            if (st.state === 'matched') text = `แชทนี้ล็อกไว้กับ <b>${esc(st.lockedPreset)}</b>`;
+            else if (st.state === 'missing') text = `แชทนี้ล็อกไว้กับ <b>${esc(st.lockedPreset)}</b> (หา preset ไม่พบ)`;
+            else if (st.state === 'mismatch') text = `แชทนี้ล็อกไว้กับ <b>${esc(st.lockedPreset)}</b> แต่ตอนนี้ใช้ <b>${esc(st.currentPreset)}</b>`;
+            $id('pf_lock_state').innerHTML = text;
+            $id('pf_lock_toggle').innerHTML = st.state === 'matched'
                 ? '<i class="fa-solid fa-lock-open"></i> ปลดล็อก'
-                : `<i class="fa-solid fa-thumbtack"></i> ล็อก ${esc(currentPresetName())}`;
+                : `<i class="fa-solid fa-thumbtack"></i> ล็อก ${esc(st.currentPreset)}`;
         }
     }
     const warn = $id('pf_lock_stcl');
-    if (warn) warn.hidden = !(settings().chatLock && stclChatMemory());
+    if (warn) warn.hidden = !(st.enabled && stclChatMemory());
+    emitLockChanged();
 }
 
 function registerCommands() {
@@ -865,18 +432,326 @@ function registerCommands() {
     }));
 }
 
+// ---------------------------------------------------------------- connection profile guard
+
+const pendingCommits = new Map(); // id -> { savedAt, expected }
+const healHistory = new Map();    // id -> timestamps[]
+
+function loadSnapshots() {
+    try {
+        const raw = localStorage.getItem(SNAPSHOT_KEY);
+        if (!raw) return {};
+        return parseSnapshots(raw).snapshots;
+    } catch { return {}; }
+}
+
+function saveSnapshots(store) {
+    try {
+        localStorage.setItem(SNAPSHOT_KEY, JSON.stringify(serializeSnapshots(store)));
+    } catch (e) {
+        console.warn(LOG, 'saveSnapshots failed', e);
+    }
+}
+
+function reasonThai(reason) {
+    switch (reason) {
+        case 'looks_like_api_key': return 'ช่อง URL มีค่าคล้าย API key';
+        case 'embedded_key': return 'มี API key ฝังอยู่ใน URL';
+        case 'contains_whitespace': return 'ช่อง URL มีช่องว่างหรือขึ้นบรรทัดใหม่';
+        case 'missing_scheme': return 'URL ไม่มี http:// หรือ https://';
+        case 'empty_required': return 'Custom Endpoint ต้องระบุ URL';
+        case 'invalid_host': return 'ชื่อโฮสต์ของ URL ไม่ถูกต้อง';
+        case 'invalid_url': return 'รูปแบบ URL ไม่ถูกต้อง';
+        default: return 'ค่า URL ไม่ถูกต้อง';
+    }
+}
+
+/** Harden URL inputs against iOS WebKit AutoFill dropping API keys into the URL box. */
+function hardenInputs() {
+    for (const id of ['custom_api_url_text', 'openai_reverse_proxy']) {
+        const el = $id(id);
+        if (!el) continue;
+        el.setAttribute('autocomplete', 'off');
+        el.setAttribute('autocorrect', 'off');
+        el.setAttribute('autocapitalize', 'off');
+        el.setAttribute('spellcheck', 'false');
+        el.setAttribute('data-lpignore', 'true');
+    }
+}
+
+function readDomDraft(liveProfile = null) {
+    const api = String($id('chat_completion_source')?.value ?? liveProfile?.api ?? '').trim();
+    const apiUrlEl = $id('custom_api_url_text');
+    const proxyEl = $id('openai_reverse_proxy');
+    const customModelEl = $id('custom_model_id');
+    const apiUrl = apiUrlEl ? String(apiUrlEl.value ?? '') : String(liveProfile?.['api-url'] ?? '');
+    const proxy = proxyEl ? String(proxyEl.value ?? '') : String(liveProfile?.proxy ?? '');
+    let model = String(liveProfile?.model ?? '');
+    if (api === 'custom' && customModelEl) {
+        model = String(customModelEl.value ?? '');
+    } else if (api) {
+        const sel = $id(`model_${api}_select`);
+        if (sel && sel.value) model = String(sel.value);
+    }
+    return { api, apiUrl, proxy, model };
+}
+
+function applyDomPatches(domPatches, api = '') {
+    if (!domPatches || typeof domPatches !== 'object') return;
+    const setVal = (el, v) => {
+        if (!el) return;
+        if (String(el.value ?? '') === String(v)) return;
+        el.value = String(v);
+        el.dispatchEvent(new Event('input', { bubbles: true }));
+        el.dispatchEvent(new Event('change', { bubbles: true }));
+    };
+    if ('api-url' in domPatches) setVal($id('custom_api_url_text'), domPatches['api-url']);
+    if ('proxy' in domPatches) setVal($id('openai_reverse_proxy'), domPatches.proxy);
+    if ('model' in domPatches && (api === 'custom' || $id('chat_completion_source')?.value === 'custom')) {
+        setVal($id('custom_model_id'), domPatches.model);
+    }
+}
+
+function onConnectionSaveCapture(e) {
+    if (!settings().profileGuard || !isChatCompletion()) return;
+    const btn = /** @type {HTMLElement|null} */ (e.target)?.closest?.('#connection_profiles_update_button, #connection_profiles_create_button');
+    if (!btn) return;
+
+    try { document.activeElement?.blur?.(); } catch { /* ignore */ }
+    for (const id of ['custom_api_url_text', 'openai_reverse_proxy', 'custom_model_id']) {
+        const el = $id(id);
+        if (!el || el.offsetParent === null) continue;
+        el.dispatchEvent(new Event('input', { bubbles: true }));
+        el.dispatchEvent(new Event('change', { bubbles: true }));
+    }
+
+    const liveProfile = activeCcProfile();
+    const store = loadSnapshots();
+    const snapshot = liveProfile ? store[liveProfile.id] ?? null : null;
+    const domDraft = readDomDraft(liveProfile);
+    const res = evaluatePreSaveCommit(domDraft, liveProfile, snapshot);
+
+    if (!res.allowSave) {
+        e.preventDefault();
+        e.stopImmediatePropagation();
+        if (res.fallbackUrl) {
+            const targetId = res.field === 'proxy' ? 'openai_reverse_proxy' : 'custom_api_url_text';
+            applyDomPatches({ [res.field]: res.fallbackUrl }, domDraft.api);
+            const el = $id(targetId);
+            if (el) el.value = res.fallbackUrl;
+        }
+        toast.err(`หยุดการบันทึก Connection Profile: ${reasonThai(res.reason)}${res.fallbackUrl ? ' (คืนค่า URL เดิมให้แล้ว)' : ''}`);
+        return;
+    }
+
+    // Post-click commit: ensure any missed fields land on the profile and persist snapshot immediately.
+    setTimeout(() => {
+        try {
+            const prof = activeCcProfile();
+            if (!prof) return;
+            let patched = false;
+            for (const f of ['api-url', 'proxy', 'model']) {
+                if (res.sanitized[f] !== undefined && String(prof[f] ?? '') !== res.sanitized[f]) {
+                    prof[f] = res.sanitized[f];
+                    patched = true;
+                }
+            }
+            pendingCommits.set(prof.id, { savedAt: Date.now(), expected: { ...res.sanitized } });
+            const curStore = loadSnapshots();
+            const up = upsertProfileSnapshot(curStore, prof, { source: 'pre-save' });
+            if (up.updated) saveSnapshots(up.store);
+            if (patched) flushSave();
+            renderSettingsState();
+        } catch (err) {
+            console.error(LOG, 'post-save commit', err);
+        }
+    }, 0);
+}
+
+function verifyLoadedProfile() {
+    if (!settings().profileGuard || !isChatCompletion()) return;
+    const liveProfile = activeCcProfile();
+    if (!liveProfile) return;
+
+    const store = loadSnapshots();
+    const snapshot = store[liveProfile.id] ?? null;
+    const pendingCommit = pendingCommits.get(liveProfile.id) ?? null;
+    const domState = {};
+    const urlEl = $id('custom_api_url_text');
+    const proxyEl = $id('openai_reverse_proxy');
+    const modelEl = $id('custom_model_id');
+    if (urlEl) domState.apiUrl = urlEl.value;
+    if (proxyEl) domState.proxy = proxyEl.value;
+    if (modelEl && liveProfile.api === 'custom') domState.model = modelEl.value;
+
+    const s = settings();
+    const plan = planProfileHeal({
+        liveProfile,
+        domState,
+        snapshot,
+        pendingCommit,
+        options: {
+            autoHealCorruptedUrl: !!s.autoHealCorruptedUrl,
+            autoHealPendingDrift: !!s.autoHealPendingDrift,
+        },
+        healHistory,
+    });
+
+    if (plan.action === 'capture') {
+        const up = upsertProfileSnapshot(store, liveProfile, { source: 'verified-load' });
+        if (up.updated) {
+            saveSnapshots(up.store);
+            renderSettingsState();
+        }
+        return;
+    }
+
+    if (plan.action === 'sync_dom') {
+        applyDomPatches(plan.domPatches, liveProfile.api);
+        return;
+    }
+
+    if (plan.action === 'heal') {
+        const prevValues = {};
+        for (const [k, v] of Object.entries(plan.profilePatches)) {
+            prevValues[k] = liveProfile[k];
+            liveProfile[k] = v;
+        }
+        applyDomPatches(plan.domPatches, liveProfile.api);
+        flushSave();
+        const isDrift = plan.reasons.includes('reverted_after_save');
+        const name = esc(liveProfile.name || liveProfile.id);
+        if (isDrift && globalThis.toastr?.info) {
+            globalThis.toastr.info(
+                `กู้ค่าของโปรไฟล์ “${name}” ที่เด้งกลับหลัง Save คืนให้แล้ว<br><small>แตะเพื่อเก็บค่าใหม่แทน</small>`,
+                'Profile Guard',
+                {
+                    timeOut: 8000, extendedTimeOut: 4000, closeButton: true, escapeHtml: false,
+                    onclick: () => {
+                        pendingCommits.delete(liveProfile.id);
+                        Object.assign(liveProfile, prevValues);
+                        applyDomPatches(prevValues, liveProfile.api);
+                        const up = upsertProfileSnapshot(loadSnapshots(), liveProfile, { source: 'user-override' });
+                        if (up.updated) saveSnapshots(up.store);
+                        flushSave();
+                        renderSettingsState();
+                        toast.ok(`เก็บค่าใหม่ของ “${name}” ลง Snapshot แล้ว`);
+                    },
+                },
+            );
+        } else {
+            toast.warn(`กู้ URL ของโปรไฟล์ “${name}” คืนจาก Snapshot แล้ว (${reasonThai(plan.reasons[0])})`);
+        }
+        renderSettingsState();
+        return;
+    }
+
+    if (plan.action === 'prompt') {
+        toast.warn(`โปรไฟล์ “${esc(liveProfile.name || liveProfile.id)}” มีช่อง URL ผิดปกติ (${reasonThai(plan.reasons[0])}) และยังไม่มี Snapshot ให้กู้คืน — กรุณาตรวจสอบช่อง Server URL`);
+        return;
+    }
+
+    if (plan.action === 'halt_loop') {
+        toast.warn(`หยุดกู้ค่าโปรไฟล์ “${esc(liveProfile.name || liveProfile.id)}” อัตโนมัติชั่วคราว เพราะค่าถูกเปลี่ยนกลับซ้ำหลายครั้งใน 20 วินาที`);
+    }
+}
+
+const verifyLoadedProfileSoon = debounce(verifyLoadedProfile, 300);
+
+function snapshotAllProfiles() {
+    let store = loadSnapshots();
+    let saved = 0;
+    let skipped = 0;
+    for (const p of ccProfiles()) {
+        const up = upsertProfileSnapshot(store, p, { source: 'manual' });
+        if (up.updated) { store = up.store; saved++; }
+        else if (up.reason !== 'unchanged') skipped++;
+    }
+    saveSnapshots(store);
+    renderSettingsState();
+    const total = Object.keys(store).length;
+    toast.ok(`ถ่าย Snapshot แล้ว (อัปเดต ${saved} · รวม ${total} โปรไฟล์${skipped ? ` · ข้าม ${skipped} โปรไฟล์ที่ URL ผิดปกติ` : ''})`);
+    return { saved, skipped, total };
+}
+
+function exportSnapshotsFile() {
+    const payload = serializeSnapshots(loadSnapshots());
+    downloadJson(payload, `pf-cp-snapshots-${new Date().toISOString().slice(0, 10)}.json`);
+    toast.ok(`ส่งออก Snapshot ${Object.keys(payload.snapshots).length} โปรไฟล์แล้ว`);
+}
+
+function importSnapshotsFile() {
+    const input = document.createElement('input');
+    input.type = 'file';
+    input.accept = '.json,application/json';
+    input.addEventListener('change', async () => {
+        const file = input.files?.[0];
+        if (!file) return;
+        try {
+            const text = await file.text();
+            const { snapshots, imported, skipped } = parseSnapshots(text);
+            const merged = { ...loadSnapshots(), ...snapshots };
+            saveSnapshots(merged);
+            renderSettingsState();
+            toast.ok(`นำเข้า Snapshot ${imported} โปรไฟล์${skipped ? ` (ข้าม ${skipped} รายการที่ไม่สมบูรณ์)` : ''}`);
+        } catch (err) {
+            console.error(LOG, 'import snapshots', err);
+            toast.err('อ่านไฟล์ Snapshot ไม่สำเร็จ');
+        }
+    });
+    input.click();
+}
+
+function scanAndHealAll() {
+    const store = loadSnapshots();
+    let healed = 0;
+    let unrecoverable = 0;
+    const active = activeCcProfile();
+    for (const p of ccProfiles()) {
+        const check = inspectApiUrl(p['api-url'], { allowEmpty: p.api !== 'custom' });
+        if (check.ok) continue;
+        const snap = store[p.id];
+        const snapOk = snap && inspectApiUrl(snap['api-url'], { allowEmpty: p.api !== 'custom' }).ok;
+        if (snapOk) {
+            p['api-url'] = snap['api-url'];
+            if (active && active.id === p.id) applyDomPatches({ 'api-url': snap['api-url'] }, p.api);
+            healed++;
+        } else {
+            unrecoverable++;
+        }
+    }
+    if (healed) flushSave();
+    renderSettingsState();
+    if (!healed && !unrecoverable) toast.ok('ไม่พบ Connection Profile ที่ช่อง URL พัง');
+    else toast.info(`กู้คืนได้ ${healed} โปรไฟล์${unrecoverable ? ` · อีก ${unrecoverable} โปรไฟล์ยังไม่มี Snapshot` : ''}`);
+    return { healed, unrecoverable };
+}
+
+function onCabCpSynced(e) {
+    const id = e?.detail?.id;
+    const profile = e?.detail?.profile;
+    if (!id || !profile) return;
+    pendingCommits.delete(id);
+    const up = upsertProfileSnapshot(loadSnapshots(), profile, { source: 'cab-sync' });
+    if (up.updated) {
+        saveSnapshots(up.store);
+        renderSettingsState();
+    }
+}
+
+function onCabCpDeleted(e) {
+    const id = e?.detail?.id;
+    if (!id) return;
+    pendingCommits.delete(id);
+    const next = removeProfileSnapshot(loadSnapshots(), id);
+    saveSnapshots(next);
+    renderSettingsState();
+}
+
 // ---------------------------------------------------------------- keep regex scripts switched on
 
-/*
- * A Regex Preset (applied by us, by a connection profile or from the Regex panel) switches OFF every
- * script missing from its snapshot. Its snapshot of character (scoped) and preset-embedded scripts only
- * knows the character / preset it was saved with, so on any other card or preset those scripts go off —
- * and stay off, since the flag is written into the card / preset file. Here they are switched back on.
- * Applying a Regex Preset always ends with a chat reload (CHAT_CHANGED), which is when we check.
- */
-
 let enforcing = false;
-const enforceRounds = new Map(); // chat -> times we switched scripts back on (see looping)
+const enforceRounds = new Map();
 let enforceWarned = '';
 
 const allOn = scripts => scripts.map(x => (x?.disabled ? { ...x, disabled: false } : x));
@@ -896,7 +771,7 @@ async function enforceRegexOn() {
         if (enforceWarned !== key) {
             enforceWarned = key;
             console.warn(LOG, 'regex scripts keep getting switched off again; stopped switching them on for this chat');
-            toast.warn('regex ของการ์ด/preset ถูกปิดซ้ำทุกครั้งที่เปิดกลับ (น่าจะมี Regex Preset จาก connection profile, Character Locks หรือสคริปต์ของ preset ตั้งซ้ำอยู่) หยุดเปิดกลับให้ในแชทนี้แล้ว กันหน้าค้าง');
+            toast.warn('regex ของการ์ด/preset ถูกปิดซ้ำทุกครั้งที่เปิดกลับ หยุดเปิดกลับให้ในแชทนี้แล้ว กันหน้าค้าง');
         }
         return;
     }
@@ -920,7 +795,7 @@ async function enforceRegexOn() {
         }
         if (turnedOn.length) {
             console.log(LOG, 'regex scripts switched back on:', turnedOn.join(', '));
-            await c.reloadCurrentChat(); // re-render with the scripts on; also refreshes the Regex panel
+            await c.reloadCurrentChat();
         }
     } catch (e) {
         console.error(LOG, 'could not switch regex scripts on', e);
@@ -931,47 +806,40 @@ async function enforceRegexOn() {
 
 const enforceRegexOnSoon = debounce(enforceRegexOn, 400);
 
-// ---------------------------------------------------------------- connection profile clean-up
+// ---------------------------------------------------------------- connection profile preset cleanup (1-step undo)
 
-const ccProfiles = () => (ctx().extensionSettings.connectionManager?.profiles ?? []).filter(p => p.mode === 'cc');
-
-function profileFieldCounts() {
-    const counts = {};
-    for (const f of Object.keys(PROFILE_FIELDS)) counts[f] = ccProfiles().filter(p => p[f] !== undefined).length;
-    return counts;
-}
-
-async function cleanProfiles(fields) {
-    const targets = ccProfiles().filter(p => fields.some(f => p[f] !== undefined || !(p.exclude ?? []).includes(f)));
-    if (!targets.length) return;
-    const withValues = ccProfiles().filter(p => fields.some(f => p[f] !== undefined));
-    const names = fields.map(f => PROFILE_FIELDS[f].label).join(', ');
+async function cleanProfilePresets() {
+    const field = 'preset';
+    const targets = ccProfiles().filter(p => p[field] !== undefined || !(p.exclude ?? []).includes(field));
+    if (!targets.length) {
+        toast.info('ไม่มี Connection Profile ที่เก็บ Settings Preset ไว้แล้ว');
+        return;
+    }
+    const withValues = ccProfiles().filter(p => p[field] !== undefined);
     const ok = await ctx().Popup.show.confirm(
-        'เอาค่าออกจาก connection profile',
-        `จะลบ <b>${esc(names)}</b> ออกจาก Chat Completion profile ทั้งหมด (${withValues.length} ตัวที่มีค่านี้อยู่) และตั้งให้ไม่บันทึกค่านี้อีกเวลากด Update<br><small>กดย้อนกลับได้จากหน้าตั้งค่านี้</small>`,
+        'ล้าง Settings Preset ออกจาก Connection Profile',
+        `จะลบ <b>Settings Preset</b> ออกจาก Chat Completion profile ทั้งหมด (${withValues.length} โปรไฟล์ที่มีค่านี้อยู่) และตั้งไม่ให้บันทึกค่านี้อีกเวลากด Update เพื่อไม่ให้ทับล็อกแชท<br><small>กดย้อนกลับได้จากหน้าตั้งค่านี้</small>`,
     );
     if (!ok) return;
     const backup = [];
     for (const p of targets) {
         const entry = { id: p.id, values: {}, exclude: Array.isArray(p.exclude) ? [...p.exclude] : null };
-        for (const f of fields) {
-            if (p[f] !== undefined) entry.values[f] = p[f];
-            delete p[f];
-        }
-        p.exclude = [...new Set([...(p.exclude ?? []), ...fields])];
+        if (p[field] !== undefined) entry.values[field] = p[field];
+        delete p[field];
+        p.exclude = [...new Set([...(p.exclude ?? []), field])];
         backup.push(entry);
     }
-    settings().lastCleanup = { at: Date.now(), fields, entries: backup };
+    settings().lastCleanup = { at: Date.now(), fields: [field], entries: backup };
     save();
     renderSettingsState();
-    toast.ok(`ลบ ${names} ออกจาก ${withValues.length} profile แล้ว`);
+    toast.ok(`ล้าง Settings Preset ออกจาก ${withValues.length} โปรไฟล์แล้ว`);
 }
 
 function undoCleanup() {
     const s = settings();
     const last = s.lastCleanup;
     if (!last) return;
-    const profiles = ctx().extensionSettings.connectionManager?.profiles ?? [];
+    const profiles = ctx().extensionSettings?.connectionManager?.profiles ?? [];
     let n = 0;
     for (const entry of last.entries) {
         const p = profiles.find(x => x.id === entry.id);
@@ -983,7 +851,7 @@ function undoCleanup() {
     s.lastCleanup = null;
     save();
     renderSettingsState();
-    toast.ok(`คืนค่าให้ ${n} profile แล้ว`);
+    toast.ok(`คืนค่าให้ ${n} โปรไฟล์แล้ว`);
 }
 
 // ---------------------------------------------------------------- settings panel
@@ -1000,24 +868,25 @@ function renderSettings() {
                 <div class="inline-drawer-icon fa-solid fa-circle-chevron-down down"></div>
             </div>
             <div class="inline-drawer-content">
-                <label class="checkbox_label"><input type="checkbox" id="pf_enabled"> ตั้งรูปแบบตาม preset อัตโนมัติ</label>
-                <label class="checkbox_label"><input type="checkbox" id="pf_notify"> แจ้งเตือนเมื่อตั้งรูปแบบ</label>
-                <label class="checkbox_label"><input type="checkbox" id="pf_topbar"> ช่องเลือก preset บนแถบด้านบนของแชท (Chat Top Bar / Top Info Bar)</label>
-                <label class="checkbox_label" title="ข้อความ API – model ด้านขวาของแถบกินที่ ซ่อนเมื่อจอกว้างไม่ถึง 600px"><input type="checkbox" id="pf_hidestatus"> ซ่อนข้อความ API – model บนจอแคบ</label>
-                <small id="pf_topbar_state" class="pf_note"></small>
-                <label class="checkbox_label"><input type="checkbox" id="pf_askimport"> นำเข้า preset แล้วถามว่าเป็นเวอร์ชันใหม่ของตัวไหน</label>
-
-                <div class="pf_set_title">ล็อก preset กับแชท</div>
+                <div class="pf_set_title">ล็อก preset ประจำแชท</div>
                 <label class="checkbox_label"><input type="checkbox" id="pf_chatlock"> เปิดแชทที่ล็อกไว้แล้วสลับไป preset นั้นให้</label>
                 <div id="pf_lock_row" class="pf_set_row">
                     <span id="pf_lock_state"></span>
                     <div id="pf_lock_toggle" class="menu_button"></div>
                 </div>
-                <small class="pf_note">ล็อกแค่ preset ไม่แตะ connection · กดหมุดข้างช่อง preset บนแถบด้านบน หรือพิมพ์ <code>/preset-lock</code> ก็ได้ · branch ที่แตกจากแชทจะได้ล็อกเดิมติดไปด้วย</small>
-                <small id="pf_lock_stcl" class="pf_note pf_warn" hidden>Character Locks (STCL) เปิด "Remember per chat" อยู่ มันจะสลับ preset ตามที่ตัวเองจำไว้ แย่งกับล็อกนี้และทำให้แชทรีโหลดซ้ำ ปิด Remember per chat ของ STCL (หรือปิด STCL) ถ้าจะใช้ล็อกของที่นี่</small>
+                <small class="pf_note">ล็อกแค่ preset ไม่แตะ connection · กดหมุดข้างช่อง preset บน Chat Top Bar หรือพิมพ์ <code>/preset-lock</code> ก็ได้ · branch ที่แตกจากแชทจะได้ล็อกเดิมติดไปด้วย</small>
+                <small id="pf_lock_stcl" class="pf_note pf_warn" hidden>Character Locks (STCL) เปิด "Remember per chat" อยู่ มันจะสลับ preset ตามที่ตัวเองจำไว้ แย่งกับล็อกนี้และทำให้แชทรีโหลดซ้ำ ปิด Remember per chat ของ STCL ถ้าจะใช้ล็อกของที่นี่</small>
+                <div class="pf_set_row">
+                    <span id="pf_bind_state"></span>
+                    <div id="pf_bind_toggle" class="menu_button"></div>
+                </div>
 
                 <div class="pf_set_title">ย้ายล็อก preset เก่า → ใหม่</div>
+                <label class="checkbox_label"><input type="checkbox" id="pf_askimport"> นำเข้า preset แล้วถามว่าเป็นเวอร์ชันใหม่ของตัวไหน</label>
                 <small class="pf_note">เมื่อแทนที่หรือเปลี่ยนชื่อ preset ระบบจะจำคู่ไว้ให้เอง แชทที่ล็อกชื่อเดิมจะย้ายมาชื่อใหม่อัตโนมัติเมื่อเปิดแชท หรือเพิ่มคู่เองด้านล่างก็ได้</small>
+                <div class="pf_btns">
+                    <div id="pf_replace_cur" class="menu_button" title="ให้ preset ปัจจุบันมาแทนตัวเก่าโดยคงชื่อใหม่ไว้ ล็อกแชทเดิมจะย้ายตามอัตโนมัติ"><i class="fa-solid fa-code-compare"></i> เป็นเวอร์ชันใหม่ของ…</div>
+                </div>
                 <div id="pf_redir_list" class="pf_redir_list"></div>
                 <div class="pf_redir_form">
                     <div class="pf_redir_field">
@@ -1032,23 +901,31 @@ function renderSettings() {
                     </div>
                 </div>
 
+                <div class="pf_set_title">ป้องกัน Connection Profile (Profile Guard)</div>
+                <label class="checkbox_label"><input type="checkbox" id="pf_guard_on"> เปิด Profile Guard (กันช่อง URL เป็น API key + บังคับบันทึกค่าก่อนเซฟ)</label>
+                <label class="checkbox_label"><input type="checkbox" id="pf_guard_heal_url"> แก้ URL ที่พังคืนจาก Snapshot อัตโนมัติ</label>
+                <label class="checkbox_label"><input type="checkbox" id="pf_guard_heal_drift"> กู้ค่าที่เด้งกลับอัตโนมัติหลังกด Save</label>
+                <div id="pf_snap_status" class="pf_status_line">Snapshot ที่บันทึกไว้: 0 โปรไฟล์</div>
+                <div class="pf_btns">
+                    <div id="pf_snap_now" class="menu_button"><i class="fa-solid fa-camera"></i> ถ่าย Snapshot ตอนนี้</div>
+                    <div id="pf_snap_export" class="menu_button"><i class="fa-solid fa-download"></i> ส่งออก JSON</div>
+                    <div id="pf_snap_import" class="menu_button"><i class="fa-solid fa-upload"></i> นำเข้า JSON</div>
+                    <div id="pf_snap_heal" class="menu_button"><i class="fa-solid fa-kit-medical"></i> ตรวจและกู้ค่าที่พัง</div>
+                </div>
+                <small class="pf_note">ล้าง Settings Preset ออกจาก Connection Profile เพื่อไม่ให้การสลับท่อเชื่อมต่อมาทับล็อกแชท (<span id="pf_clean_count">0 โปรไฟล์</span>)</small>
+                <div class="pf_btns">
+                    <div id="pf_clean_run" class="menu_button"><i class="fa-solid fa-broom"></i> ล้าง Settings Preset ออกจากทุก Connection Profile</div>
+                    <div id="pf_clean_undo" class="menu_button" hidden><i class="fa-solid fa-rotate-left"></i> ย้อนกลับ</div>
+                </div>
+
                 <div class="pf_set_title">Regex scripts</div>
                 <label class="checkbox_label"><input type="checkbox" id="pf_scoped_on"> เปิด Scoped scripts (regex ในการ์ดตัวละคร) เสมอ</label>
                 <label class="checkbox_label"><input type="checkbox" id="pf_presetrx_on"> เปิด Preset scripts (regex ในไฟล์ preset) เสมอ</label>
-                <small class="pf_note">Regex Preset (และ connection profile ที่เก็บ Regex Preset ไว้) จะปิด script ทุกตัวที่ไม่ได้อยู่ในชุดตอนบันทึก ซึ่งรวมถึง regex ของการ์ดตัวอื่นและของ preset ตัวอื่นด้วย ติ๊กไว้แล้ว script ที่ถูกปิดจะเปิดกลับเองทันที · ข้อเสียคือถ้าไปปิดทีละตัวเอง พอเปลี่ยนแชทก็จะถูกเปิดคืน</small>
+                <label class="checkbox_label"><input type="checkbox" id="pf_notify"> แจ้งเตือนเมื่อย้ายล็อกแชทอัตโนมัติ</label>
 
-                <div class="pf_set_title">ผูก preset กับ connection</div>
-                <div class="pf_set_row">
-                    <span id="pf_bind_state"></span>
-                    <div id="pf_bind_toggle" class="menu_button"></div>
-                </div>
-
-                <div class="pf_set_title">ล้างค่าที่ทับกันใน connection profile</div>
-                <small class="pf_note">ถ้า profile บันทึกค่าเหล่านี้ไว้ ตอนสลับ profile มันจะทับค่าที่ preset ตั้งให้ เอาออกเพื่อให้ profile เหลือแค่ท่อ (API · endpoint · key · model · post-processing)</small>
-                <div id="pf_clean_fields" class="pf_clean_fields"></div>
+                <div class="pf_set_title">เวอร์ชัน &amp; อัปเดต</div>
                 <div class="pf_btns">
-                    <div id="pf_clean_run" class="menu_button"><i class="fa-solid fa-broom"></i> เอาออกจากทุก profile</div>
-                    <div id="pf_clean_undo" class="menu_button" hidden><i class="fa-solid fa-rotate-left"></i> ย้อนกลับครั้งล่าสุด</div>
+                    <div id="pf_reload" class="menu_button"><i class="fa-solid fa-rotate"></i> โหลดเวอร์ชันล่าสุด</div>
                 </div>
             </div>
         </div>
@@ -1059,15 +936,17 @@ function renderSettings() {
         el.checked = !!s[key];
         el.addEventListener('change', () => { s[key] = el.checked; save(); after?.(); });
     };
-    bind('pf_enabled', 'enabled');
-    bind('pf_notify', 'notify');
-    bind('pf_topbar', 'topBar', () => { syncTopBar(); renderSettingsState(); });
-    bind('pf_hidestatus', 'hideStatusNarrow', applyBodyClasses);
+    bind('pf_chatlock', 'chatLock', () => { syncLockUi(); applyChatLockSoon(); });
+    bind('pf_askimport', 'askOnImport');
+    bind('pf_guard_on', 'profileGuard');
+    bind('pf_guard_heal_url', 'autoHealCorruptedUrl');
+    bind('pf_guard_heal_drift', 'autoHealPendingDrift');
     bind('pf_scoped_on', 'scopedAlwaysOn', enforceRegexOn);
     bind('pf_presetrx_on', 'presetScriptsAlwaysOn', enforceRegexOn);
-    bind('pf_askimport', 'askOnImport');
-    bind('pf_chatlock', 'chatLock', () => { syncLockUi(); applyChatLockSoon(); });
+    bind('pf_notify', 'notify');
+
     $id('pf_lock_toggle').addEventListener('click', () => toggleChatLock());
+    $id('pf_replace_cur').addEventListener('click', () => offerReplace(currentPresetName()));
 
     $id('pf_redir_add').addEventListener('click', async () => {
         const fromEl = /** @type {HTMLInputElement} */ ($id('pf_redir_from'));
@@ -1092,24 +971,21 @@ function renderSettings() {
         toast.info(`ยกเลิกการย้ายล็อกของ “${esc(from)}” แล้ว`);
     });
 
-    $id('pf_clean_fields').innerHTML = Object.entries(PROFILE_FIELDS).map(([f, { label, checked }]) =>
-        `<label class="checkbox_label"><input type="checkbox" data-f="${f}" ${checked ? 'checked' : ''}> ${esc(label)} <small class="pf_count" data-f="${f}"></small></label>`).join('');
-    $id('pf_clean_run').addEventListener('click', () => {
-        const fields = [...$id('pf_clean_fields').querySelectorAll('input:checked')].map(i => i.dataset.f);
-        if (!fields.length) { toast.info('เลือกอย่างน้อยหนึ่งค่า'); return; }
-        cleanProfiles(fields);
-    });
+    $id('pf_snap_now').addEventListener('click', snapshotAllProfiles);
+    $id('pf_snap_export').addEventListener('click', exportSnapshotsFile);
+    $id('pf_snap_import').addEventListener('click', importSnapshotsFile);
+    $id('pf_snap_heal').addEventListener('click', scanAndHealAll);
+    $id('pf_clean_run').addEventListener('click', cleanProfilePresets);
     $id('pf_clean_undo').addEventListener('click', undoCleanup);
+    $id('pf_reload').addEventListener('click', reloadWithFreshFiles);
 
     $id('pf_bind_toggle').addEventListener('click', () => {
-        // Let SillyTavern's own toggle do the work, so its handler and state stay authoritative.
         const label = document.querySelector('label[for="bind_preset_to_connection"]');
         if (label) label.click(); else $('#bind_preset_to_connection').prop('checked', (_, v) => !v).trigger('input');
         setTimeout(renderSettingsState, 50);
     });
     $('#bind_preset_to_connection').on('input change', () => setTimeout(renderSettingsState, 0));
 
-    // Counts change when profiles are created/updated elsewhere; refresh whenever the drawer is opened.
     $id('pf_settings').querySelector('.inline-drawer-toggle').addEventListener('click', () => setTimeout(renderSettingsState, 0));
     renderSettingsState();
 }
@@ -1148,36 +1024,30 @@ function renderSettingsState() {
     if (!$id('pf_settings')) return;
     const bound = !!(/** @type {HTMLInputElement} */ ($id('bind_preset_to_connection'))?.checked);
     $id('pf_bind_state').innerHTML = bound
-        ? '<i class="fa-solid fa-link pf_bad_text"></i> <b>ผูกอยู่</b> — เปลี่ยน preset แล้ว source / endpoint / model จะเปลี่ยนตาม'
+        ? '<i class="fa-solid fa-link pf_bad_text"></i> <b>ผูกอยู่</b> — เปลี่ยน preset แล้ว connection จะเปลี่ยนตาม'
         : '<i class="fa-solid fa-link-slash pf_good_text"></i> <b>ไม่ผูก</b> — เปลี่ยน preset แล้ว connection อยู่นิ่ง';
     $id('pf_bind_toggle').innerHTML = bound ? '<i class="fa-solid fa-link-slash"></i> เลิกผูก' : '<i class="fa-solid fa-link"></i> ผูกกลับ';
 
-    const counts = profileFieldCounts();
-    $id('pf_clean_fields').querySelectorAll('.pf_count').forEach(el => {
-        const n = counts[el.dataset.f];
-        el.textContent = n ? `(${n} profile)` : '(ไม่มี)';
-    });
-    syncLockUi();
-    renderRedirectsUi();
+    const snapCount = Object.keys(loadSnapshots()).length;
+    const snapEl = $id('pf_snap_status');
+    if (snapEl) snapEl.textContent = `Snapshot ที่บันทึกไว้: ${snapCount} โปรไฟล์`;
+
+    const presetCount = ccProfiles().filter(p => p.preset !== undefined).length;
+    const cleanCountEl = $id('pf_clean_count');
+    if (cleanCountEl) cleanCountEl.textContent = presetCount ? `${presetCount} โปรไฟล์ที่มีค่านี้อยู่` : 'ไม่มีโปรไฟล์ที่มีค่านี้อยู่';
+
     const last = settings().lastCleanup;
     const undo = $id('pf_clean_undo');
-    undo.hidden = !last;
-    if (last) undo.title = `ย้อนการล้าง ${last.fields.map(f => PROFILE_FIELDS[f]?.label ?? f).join(', ')} เมื่อ ${new Date(last.at).toLocaleString()}`;
-
-    const tb = $id('pf_topbar_state');
-    if (tb) {
-        tb.textContent = !settings().topBar ? '' : !$id('extensionConnectionProfiles')
-            ? 'ไม่พบแถบด้านบนของแชท — ติดตั้ง Chat Top Bar (https://github.com/inathael-58/TauriTavern-Chat-top-bar) แล้วกดไอคอนปลั๊กบนแถบเพื่อเปิดแถว connection'
-            : 'ช่อง preset อยู่ในแถว connection ของแถบด้านบน (กดไอคอนปลั๊กบนแถบเพื่อเปิด/ปิดแถวนี้)';
+    if (undo) {
+        undo.hidden = !last;
+        if (last) undo.title = `ย้อนการล้าง Settings Preset เมื่อ ${new Date(last.at).toLocaleString()}`;
     }
+
+    syncLockUi();
+    renderRedirectsUi();
 }
 
 // ---------------------------------------------------------------- stale-code check
-//
-// SillyTavern loads extension files by a fixed URL, and a home-screen web app
-// on iOS rarely does a real reload, so after "Update" the old code can keep
-// running for a long time. Compare with the manifest on the server; if it is
-// newer, refresh the cached files explicitly and reload.
 
 let versionCheckedAt = 0;
 let versionToastShown = false;
@@ -1201,8 +1071,6 @@ async function checkForNewVersion() {
 
 async function reloadWithFreshFiles() {
     try {
-        // cache: 'reload' fetches from the server and overwrites the browser's cached copy,
-        // so the page reload below picks up the new files.
         await Promise.all(['index.js', 'lib.js', 'style.css', 'manifest.json'].map(f =>
             fetch(new URL(f, BASE_URL), { cache: 'reload' }).catch(() => null)));
     } finally {
@@ -1210,58 +1078,75 @@ async function reloadWithFreshFiles() {
     }
 }
 
-async function onPresetRenamed(e, arg2) {
-    const info = parsePresetRenamedEvent(e, arg2);
-    if (info) {
-        try { await migratePresetReferences(info.oldName, info.newName); }
-        catch (err) { console.error(LOG, 'preset rename migrate', err); }
-    }
-    syncTopBar();
-    renderEditor();
-}
-
 // ---------------------------------------------------------------- init
 
 function init() {
     if (globalThis.PresetFormatting) return; // loaded twice
     settings();
-    applyBodyClasses();
     renderSettings();
+    hardenInputs();
 
     const { eventSource, event_types: E } = ctx();
-    eventSource.on(E.PRESET_CHANGED, onPresetChanged);
-    eventSource.on(E.PRESET_CHANGED, () => enforceRegexOnSoon());
-    eventSource.on(E.CHAT_CHANGED, () => enforceRegexOnSoon());
-    eventSource.on(E.CHAT_CHANGED, () => { syncLockUi(); applyChatLockSoon(); });
+    if (E.PRESET_CHANGED) {
+        eventSource.on(E.PRESET_CHANGED, onPresetChanged);
+        eventSource.on(E.PRESET_CHANGED, () => enforceRegexOnSoon());
+    }
+    if (E.OAI_PRESET_CHANGED_AFTER) eventSource.on(E.OAI_PRESET_CHANGED_AFTER, () => syncLockUi());
+    if (E.CHAT_CHANGED) {
+        eventSource.on(E.CHAT_CHANGED, () => enforceRegexOnSoon());
+        eventSource.on(E.CHAT_CHANGED, () => { syncLockUi(); applyChatLockSoon(); });
+    }
     if (E.OAI_PRESET_IMPORT_READY) eventSource.on(E.OAI_PRESET_IMPORT_READY, onPresetImportReady);
-    if (E.MAIN_API_CHANGED) eventSource.on(E.MAIN_API_CHANGED, () => { syncTopBar(); renderEditor(); });
+    if (E.MAIN_API_CHANGED) eventSource.on(E.MAIN_API_CHANGED, () => { hardenInputs(); syncLockUi(); });
+    if (E.PRESET_RENAMED) eventSource.on(E.PRESET_RENAMED, onPresetRenamed);
+    if (E.PRESET_DELETED) eventSource.on(E.PRESET_DELETED, () => { syncLockUi(); renderSettingsState(); });
+    if (E.CONNECTION_PROFILE_LOADED) eventSource.on(E.CONNECTION_PROFILE_LOADED, () => { hardenInputs(); verifyLoadedProfileSoon(); });
+
+    document.addEventListener('click', onConnectionSaveCapture, true);
+    document.addEventListener('chatautobackup:cp-synced', onCabCpSynced);
+    document.addEventListener('chatautobackup:cp-deleted', onCabCpDeleted);
+
+    const apiBlock = $id('rm_api_block');
+    if (apiBlock) new MutationObserver(() => hardenInputs()).observe(apiBlock, { childList: true, subtree: true });
+
     registerCommands();
     let started = false;
     const start = () => {
         if (started) return;
         started = true;
-        renderEditor();
-        watchForTopBar();
+        hardenInputs();
         renderSettingsState();
-        applyChatLockSoon(); // the chat open at start-up
-        const main = presetSelect();
-        if (main) {
-            main.addEventListener('change', () => setTimeout(syncTopBar, 0));
-            new MutationObserver(() => { syncTopBar(); renderEditor(); }).observe(main, { childList: true });
-        }
+        applyChatLockSoon();
+        verifyLoadedProfileSoon();
     };
-    eventSource.once(E.APP_READY, start);
-    setTimeout(start, 8000); // in case APP_READY had already fired (extension enabled without a reload)
-    if (E.PRESET_RENAMED) eventSource.on(E.PRESET_RENAMED, onPresetRenamed);
-    if (E.PRESET_DELETED) eventSource.on(E.PRESET_DELETED, () => { syncTopBar(); renderEditor(); renderSettingsState(); });
+    if (E.APP_READY) eventSource.once(E.APP_READY, start);
+    setTimeout(start, 8000);
 
     document.addEventListener('visibilitychange', () => { if (document.visibilityState === 'visible') checkForNewVersion(); });
     setTimeout(checkForNewVersion, 3000);
+
     globalThis.PresetFormatting = {
-        VERSION, checkForNewVersion, reloadWithFreshFiles, readFormat, writeFormat, applyFormat, settings,
-        syncTopBar, renderEditor, getChatLock: chatLock, setChatLock, applyChatLock, replacePreset, offerReplace,
+        VERSION,
+        checkForNewVersion,
+        reloadWithFreshFiles,
+        settings,
+        getChatLock: chatLock,
+        setChatLock,
+        toggleChatLock,
+        getChatLockState,
+        applyChatLock,
+        replacePreset,
+        offerReplace,
         resolveRedirect: name => resolveRedirect(name, settings().redirects),
         migratePresetReferences,
+        guard: {
+            getSnapshots: loadSnapshots,
+            snapshotAll: snapshotAllProfiles,
+            exportSnapshots: exportSnapshotsFile,
+            importSnapshots: importSnapshotsFile,
+            scanAndHeal: scanAndHealAll,
+            hardenInputs,
+        },
     };
     console.log(LOG, 'loaded', `v${VERSION}`);
 }
